@@ -2158,7 +2158,7 @@ public class MainActivity extends Activity {
         // two of its own views must not flicker the controls away.
         "function lookPoll(){\n" +
         "  if(location.href!==vrHref){vrHref=location.href;vrOff=false;}\n" +
-        "  if(vrOn){nagHide();feedCheck();}\n" +
+        "  if(vrOn){nagHide();feedCheck();fpsCheck();}\n" +
         "  if(vrNever||vrOff||(vrOn&&!vrAuto))return;\n" +
         "  var d=lookDetect();\n" +
         "  if(d){vrMiss=0;if(!vrOn)vrSet(true,true);}\n" +
@@ -2287,6 +2287,32 @@ public class MainActivity extends Activity {
         "  if(++feedBad<3||feedDone[location.pathname])return;\n" +
         "  var t=siteBtn(/Force2D/);if(!t)return;\n" +
         "  feedDone[location.pathname]=1;press(t,'VR FEED TOO BIG FOR THIS BOX - PLAYING 2D');\n" +
+        "  setTimeout(function(){var r=siteBtn(/RefreshStream/);\n" +
+        "    if(r)try{r.onClick({stopPropagation:function(){},nativeEvent:{}})}\n" +
+        "    catch(_){}},400);}\n" +
+        // 60fps VR feeds play badly here even when they load: a 2880x1440 60fps
+        // room decoded 52 frames/s but only 14/s reached the picture, and after
+        // a few minutes the decoder's buffers ran dry and WebGL died. The user
+        // chose smooth 2D over that, so a room whose VR feed measures over
+        // 40 frames/s for 3s is switched to its flat feed (~30fps), once per
+        // room. Only a STEREO frame (2:1 or wider) is counted, so a room already
+        // showing its 16:9 flat feed is never toggled back to 3D.
+        "var f60={p:'',w:0,f:0,t:0};\n" +
+        "function vDecoded(v){try{return v.getVideoPlaybackQuality().totalVideoFrames}\n" +
+        "  catch(_){return -1}}\n" +
+        "function fpsCheck(){\n" +
+        "  var v=document.querySelector('video'),now=performance.now();\n" +
+        "  if(!v||v.paused||v.readyState<3||!v.videoHeight||\n" +
+        "    v.videoWidth/v.videoHeight<1.9||feedDone[location.pathname]){f60.p='';return;}\n" +
+        "  var n=vDecoded(v);if(n<0)return;\n" +
+        "  if(f60.p!==location.pathname||f60.w!==v.videoWidth){\n" +
+        "    f60={p:location.pathname,w:v.videoWidth,f:n,t:now};return;}\n" +
+        "  var dt=(now-f60.t)/1000;if(dt<3)return;\n" +
+        "  var fps=(n-f60.f)/dt;f60.f=n;f60.t=now;\n" +
+        "  if(fps<=40)return;\n" +
+        "  var t=siteBtn(/Force2D/);if(!t)return;\n" +
+        "  feedDone[location.pathname]=1;\n" +
+        "  press(t,'60FPS VR FEED - PLAYING 2D FOR SMOOTH PLAYBACK');\n" +
         "  setTimeout(function(){var r=siteBtn(/RefreshStream/);\n" +
         "    if(r)try{r.onClick({stopPropagation:function(){},nativeEvent:{}})}\n" +
         "    catch(_){}},400);}\n" +
