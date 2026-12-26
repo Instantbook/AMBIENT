@@ -178,6 +178,19 @@ public class MainActivity extends Activity {
     /** When OK was last pressed on the remote. tapAt() is gated on it,
      *  so a page cannot synthesise trusted touches on itself. */
     private volatile long okKeyAt = 0;
+    /** OK is physically down right now. Gates dragStart/dragMove. */
+    private volatile boolean okDownNow = false;
+    /** The VR drag's finger, touched only on the UI thread. */
+    private boolean dragging = false;
+    private long dragDownAt = 0;
+    private float dragX = 0, dragY = 0;
+
+    private void endDrag() {
+        if (!dragging) return;
+        dragging = false;
+        touch(dragDownAt, SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_UP, dragX, dragY);
+    }
 
     /**
      * Bridge for the things a web page cannot see: the device's memory and
@@ -944,6 +957,46 @@ public class MainActivity extends Activity {
             return true;
         }
 
+        /** A REAL finger drag, for VR pages: hold OK and move the box.
+         *  Honoured only while OK is physically held - the page cannot
+         *  start one, or keep one going, by itself - and ended here, not
+         *  by the page, the moment OK comes up. */
+        @JavascriptInterface
+        public boolean dragStart(final float x, final float y) {
+            if (!okDownNow) return false;
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    if (!okDownNow) return;
+                    if (dragging) touch(dragDownAt, SystemClock.uptimeMillis(),
+                            MotionEvent.ACTION_UP, dragX, dragY);
+                    dragDownAt = SystemClock.uptimeMillis();
+                    dragX = x; dragY = y; dragging = true;
+                    touch(dragDownAt, dragDownAt, MotionEvent.ACTION_DOWN, x, y);
+                }
+            });
+            return true;
+        }
+
+        @JavascriptInterface
+        public void dragMove(final float x, final float y) {
+            if (!okDownNow) return;
+            runOnUiThread(new Runnable() {
+                public void run() {
+                    if (!dragging || !okDownNow) return;
+                    dragX = x; dragY = y;
+                    touch(dragDownAt, SystemClock.uptimeMillis(),
+                            MotionEvent.ACTION_MOVE, x, y);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void dragEnd(final float x, final float y) {
+            runOnUiThread(new Runnable() {
+                public void run() { endDrag(); }
+            });
+        }
+
         /** Turn the IMU on or off. Off by default: an always-registered
          *  50Hz listener is battery spent on a cursor nobody is using. */
         @JavascriptInterface
@@ -1638,15 +1691,21 @@ public class MainActivity extends Activity {
         "      'box-shadow:0 0 0 1px #000,0 0 8px #000;pointer-events:none';\n" +
         "    document.documentElement.appendChild(dot);}\n" +
         "  dot.style.left=cx+'px';dot.style.top=cy+'px';\n" +
-        "  dot.style.display=(curMode&&!focusV)?'block':'none';}\n" +
+        "  dot.style.display=((curMode||(vrOn&&lookOn))&&!focusV)?\n" +
+        "    'block':'none';}\n" +
         // Hover is the whole reason this mode earns its place: a menu that
         // only opens on mouseover is unreachable by any other means here.
         "function hover(){var h=null;\n" +
+        "  if(dragOn){dragMoveTo();return;}\n" +
         "  try{h=document.elementFromPoint(cx,cy)}catch(_){}\n" +
         "  if(!h)return;\n" +
         "  if(h!==hov){if(hov)fire(hov,'mouseout',cx,cy);\n" +
         "    fire(h,'mouseover',cx,cy);hov=h;}\n" +
-        "  fire(h,'mousemove',cx,cy);}\n" +
+        "  fire(h,'mousemove',cx,cy);\n" +
+        // A 3D app raycasts its pointer from pointermove and never looks
+        // at mouse events, so without this a click lands wherever the
+        // pointer last was - which on a canvas page was nowhere.
+        "  fire(h,'pointermove',cx,cy);}\n" +
         "function canScroll(d){var e=document.documentElement;\n" +
         "  var y=window.scrollY||e.scrollTop||0;\n" +
         "  if(d<0)return y>1;\n" +
@@ -1806,6 +1865,7 @@ public class MainActivity extends Activity {
         "  startScrub(v);}\n" +
         "var okDown=false,okHeld=false,okT=0;\n" +
         "function clickAt(){var h=null;\n" +
+        "  if(vrOn)hover();\n" +
         "  try{h=document.elementFromPoint(cx,cy)}catch(_){}\n" +
         // OK is what leaves the timeline again, so the mode cannot trap.
         "  if(scrub){endScrub();return true;}\n" +
@@ -1820,76 +1880,123 @@ public class MainActivity extends Activity {
         "  try{if(window.AmbientHost&&AmbientHost.tapAt){\n" +
         "    var vv=window.visualViewport,dpr=window.devicePixelRatio||1;\n" +
         "    var sc=vv?vv.scale:1,ox=vv?vv.offsetLeft:0,oy=vv?vv.offsetTop:0;\n" +
-        "    if(AmbientHost.tapAt((cx-ox)*sc*dpr,(cy-oy)*sc*dpr))return true;}\n" +
+        "    if(AmbientHost.tapAt((cx-ox)*sc*dpr,(cy-oy)*sc*dpr)){\n" +
+        "      tapT=Date.now();return true;}}\n" +
         "  }catch(_){}\n" +
         "  try{h.focus({preventScroll:true})}catch(_){}\n" +
         "  fire(h,'pointerdown',cx,cy);fire(h,'mousedown',cx,cy);\n" +
         "  fire(h,'pointerup',cx,cy);fire(h,'mouseup',cx,cy);\n" +
         "  try{h.click()}catch(_){}\n" +
         "  return true;}\n" +
+        // A tap is a 60ms touch, but Chromium will not hand the page the
+        // finger-up until it has answered the finger-down - so on a page
+        // busy building a 3D scene the up arrived 2.4s late, the browser
+        // called it a LONG PRESS, selected the button's text and cancelled
+        // the click. Measured on the VR site's splash, first OK after load.
+        // So for a few seconds after our own tap (and all through a held
+        // drag) a long press is refused, and a tap that became one is
+        // finished by hand with a click where it landed.
+        "var tapT=0,lpX=null;\n" +
+        "function ourTouch(){return Date.now()-tapT<4000||dragOn;}\n" +
+        "document.addEventListener('selectstart',function(e){\n" +
+        "  if(ourTouch())e.preventDefault();},true);\n" +
+        "document.addEventListener('contextmenu',function(e){\n" +
+        "  if(!ourTouch())return;\n" +
+        "  e.preventDefault();e.stopImmediatePropagation();\n" +
+        "  if(!dragOn)lpX=[e.target,e.clientX,e.clientY];},true);\n" +
+        "document.addEventListener('pointerup',function(e){\n" +
+        "  if(!lpX)return;var l=lpX;lpX=null;tapT=0;\n" +
+        "  setTimeout(function(){try{l[0].dispatchEvent(new MouseEvent(\n" +
+        "    'click',{bubbles:true,cancelable:true,composed:true,view:window,\n" +
+        "    clientX:l[1],clientY:l[2],button:0,detail:1}))}catch(_){}},0);},\n" +
+        "  true);\n" +
         // Called from onNewIntent. The shortcut button is FREE on a
         // launched site - __ambientRelaunch only exists on AMBIENT's own
         // page - so one hardware button means the playback lock at home
         // and the cursor toggle out here, with no collision.
         "function curToggle(){\n" +
         "  curMode=!curMode;\n" +
-        "  try{localStorage.setItem('__ambCur',curMode?'1':'0')}\n" +
-        "  catch(_){}\n" +
+        // While VR controls run the cursor is theirs, not the site's remembered mode.
+        "  if(!vrOn){try{localStorage.setItem('__ambCur',curMode?'1':'0')}\n" +
+        "  catch(_){}}\n" +
         "  if(curMode){if(cur)cur.classList.remove('__ambsel');cur=null;\n" +
-        "    lStop();cx=innerWidth/2;cy=innerHeight/2;hover();mStart();}\n" +
+        "    cx=innerWidth/2;cy=innerHeight/2;hover();mStart();}\n" +
         "  else {mStop();if(hov){fire(hov,'mouseout',cx,cy);hov=null;}\n" +
-        "    if(scrub){scrub=null;bar().style.display='none';}\n" +
-        "    if(lookOn)lStart();}\n" +
+        "    if(scrub){scrub=null;bar().style.display='none';}}\n" +
         "  draw();\n" +
-        "  flash(curMode?(lookOn?'CURSOR - shortcut again to look around'\n" +
-        "    :'CURSOR'):(lookOn?'LOOK AROUND - centred':'HIGHLIGHT'));}\n" +
-        // ---- LOOK: the box steers a 360 / VR page ----
-        // A 360 viewer on a phone reads the orientation sensor; this box's
-        // IMU is invisible to the page (see the air mouse), so LOOK turns
-        // the box's attitude into the events a phone would send, as if it
-        // were a phone held upright: point the box left/right to turn,
-        // tilt its nose up/down to look up/down. Roll is ignored so the
-        // horizon stays level.
+        "  if(!vrOn)flash(curMode?'CURSOR':'HIGHLIGHT');}\n" +
+        // ---- VR pages: POINT and LOOK ----
+        // A 360 / VR page gets controls of its own, because the first version -
+        // the box steering the view all the time - was hard to control and swung
+        // the page's main panel off the glasses. Measured against the site it was
+        // built for: a headset app whose whole UI is panels in a 3D scene.
         //
-        // Turning is the gyro's rate about the WORLD vertical (rate . up),
-        // so it works at any holding angle; it is integrated, so it drifts
-        // slowly (about a degree per 10s, measured for the air mouse) -
-        // harmless here, since you steer by eye anyway. Up/down is
-        // corrected towards gravity and cannot drift.
+        // POINT (the default on a 3D app): the view HOLDS STILL, centred, and the
+        // box is a pointer - the dot - exactly like a VR controller's ray. OK
+        // clicks what it points at; holding OK and moving the box drags (a real
+        // touch, so lists scroll and empty space turns the view the site's own
+        // way). Left/right turn the view in 30 degree steps, up/down scroll the
+        // panel under the dot, BACK swings back to straight ahead.
         //
-        // No setting per page: LOOK switches itself on when a page both
-        // subscribes to the orientation sensor and draws a large canvas,
-        // or carries a known viewer's markings - an ad script that merely
-        // listens does not qualify. Two quick presses of the shortcut
-        // button switch it on or off by hand, and a hand-on is remembered
-        // for that site.
-        "var lookOn=false,lookAuto=false,lookOff=false,lookHref=location.href;\n" +
-        "var lLoop=0,lYaw=0,lPit=0,lRef=null,lT0=0,lG=null,lastRocket=0;\n" +
-        // The orbit fallback. A camera orbiting a target a metre away (or
-        // with inverted drag) is a viewer standing INSIDE a scene looking
-        // out - a product turntable orbits from much further back.
-        "var lCtl=null,lCtlAt=0,lAz0=0,lYaw0=0;\n" +
+        // LOOK (the default on a plain 360 viewer; the shortcut button switches):
+        // the box turns the view, smoothed, with a dead zone so a resting hand
+        // does nothing, and a reticle in the middle that OK clicks.
+        //
+        // Both steer either a page that reads the orientation sensor (LOOK sends
+        // what a phone held upright would) or a react-three-fiber OrbitControls
+        // found through the React hook in LOOK_HOOK - headset apps never read
+        // the sensor, they fall back to drag-to-orbit.
+        //
+        // No setting per page: VR controls start themselves on a page that both
+        // subscribes to the sensor and draws a large canvas, carries a known
+        // viewer's markings, or has an orbit camera standing inside its scene.
+        // Two quick presses of the shortcut switch them on or off by hand, and
+        // that choice is remembered for the site.
+        "var vrOn=false,vrAuto=false,vrOff=false,vrHref=location.href,vrMiss=0;\n" +
+        "var vrNever=false;\n" +
+        "try{vrNever=localStorage.getItem('__ambLook')==='0'}catch(_){}\n" +
+        "var lookOn=false,lLoop=0,lYaw=0,lYaw0=0,lPit=0,lRef=null,lT0=0,lG=null;\n" +
+        "var lastRocket=0,bYaw=0,bPit=0,sYaw=0,sPit=0,vYaw=0,vPit=0,tw=0;\n" +
+        "var dragOn=false,lCtl=null,lCtlAt=0,lAz0=null;\n" +
+        // A camera orbiting a target a metre away (or with inverted drag) is a
+        // viewer standing INSIDE a scene looking out - a product turntable
+        // orbits from much further back.
+        // Rescanned every 3s even once found: opening a room can mount a new
+        // control, and a cached dead one would turn nothing. A new control's
+        // own starting angle is its straight ahead.
         "function orbitFind(){\n" +
-        "  if(lCtl||Date.now()-lCtlAt<2000)return lCtl;\n" +
-        "  lCtlAt=Date.now();\n" +
+        "  if(Date.now()-lCtlAt<3000)return lCtl;\n" +
+        "  lCtlAt=Date.now();var got=null;\n" +
         "  try{if(window.__ambRoots)__ambRoots.forEach(function(r){\n" +
-        "    var c=r.containerInfo;if(lCtl||!c||!c.getState)return;\n" +
+        "    var c=r.containerInfo;if(got||!c||!c.getState)return;\n" +
         "    var s=c.getState();\n" +
-        "    if(s.controls&&s.controls.setAzimuthalAngle){lCtl=s.controls;return}\n" +
+        "    if(s.controls&&s.controls.setAzimuthalAngle){got=s.controls;return}\n" +
         "    var st=[r.current],n=0;\n" +
         "    while(st.length&&n++<20000){var f=st.pop(),p=f.memoizedProps;\n" +
         "      if(p&&p.object&&p.object.setAzimuthalAngle&&\n" +
-        "        p.object.setPolarAngle){lCtl=p.object;return}\n" +
+        "        p.object.setPolarAngle){got=p.object;return}\n" +
         "      if(f.child)st.push(f.child);if(f.sibling)st.push(f.sibling);}\n" +
         "  });}catch(_){}\n" +
+        "  if(got!==lCtl){lCtl=got;lAz0=null;\n" +
+        "    if(got)try{lAz0=got.getAzimuthalAngle()}catch(_){}\n" +
+        "    if(!lookOn)bYaw=bPit=vYaw=vPit=0;}\n" +
         "  return lCtl;}\n" +
-        "function orbitLook(c){try{return !!(c&&c.enabled!==false&&\n" +
-        "  c.object&&c.target&&(c.rotateSpeed<0||\n" +
-        "  c.object.position.distanceTo(c.target)<=1.5))}catch(_){return false}}\n" +
-        "function lApply(r,pr){var c=orbitFind();\n" +
-        "  if(orbitLook(c)){try{c.setAzimuthalAngle(lAz0+lYaw-lYaw0);\n" +
-        "    c.setPolarAngle(Math.PI/2+lPit);}catch(_){}}\n" +
-        "  else lEmit(r,pr);}\n" +
+        // The view as it really is. The site turns it too (a drag), and ◄►/BACK
+        // must start from there - BACK trusting its own last write read a
+        // dragged-away view as centred and left the room instead.
+        "function vSync(){\n" +
+        "  if(lookOn||tw)return;\n" +
+        "  var c=orbitFind();if(!orbitLook(c))return;\n" +
+        "  try{if(lAz0===null)lAz0=c.getAzimuthalAngle();\n" +
+        "    var a=c.getAzimuthalAngle()-lAz0;\n" +
+        "    while(a>Math.PI)a-=2*Math.PI;while(a<-Math.PI)a+=2*Math.PI;\n" +
+        "    vYaw=bYaw=a;vPit=bPit=c.getPolarAngle()-Math.PI/2;}catch(_){}}\n" +
+        // Not gated on .enabled: the site disables its orbit for a moment while
+        // something in the scene is being dragged, and that must not read as
+        // "no longer a VR page".
+        "function orbitLook(c){try{return !!(c&&c.object&&c.target&&\n" +
+        "  (c.rotateSpeed<0||c.object.position.distanceTo(c.target)<=1.5))}\n" +
+        "  catch(_){return false}}\n" +
         "function lookDetect(){\n" +
         "  try{\n" +
         "    if(orbitLook(orbitFind()))return true;\n" +
@@ -1906,34 +2013,66 @@ public class MainActivity extends Activity {
         "        return true;}\n" +
         "  }catch(_){}\n" +
         "  return false;}\n" +
-        "function lEmit(rate,prate){\n" +
-        "  var D=180/Math.PI,p=lPit,a=((lYaw*D)%360+360)%360;\n" +
+        // An upright phone: gravity along +y, tipping back along -z. Viewers
+        // that fuse devicemotion themselves need it to agree with the angles.
+        "function lEmit(y,p,rate,prate){\n" +
+        "  var D=180/Math.PI,a=((y*D)%360+360)%360;\n" +
         "  try{window.dispatchEvent(new DeviceOrientationEvent(\n" +
         "    'deviceorientation',{alpha:a,beta:90+p*D,gamma:0,\n" +
         "    absolute:false}))}catch(_){}\n" +
-        // An upright phone: gravity along +y, tipping back along -z.
-        // Viewers that fuse devicemotion themselves need this to agree.
         "  try{var c=Math.cos(p),s=Math.sin(p);\n" +
         "    window.dispatchEvent(new DeviceMotionEvent('devicemotion',{\n" +
         "    acceleration:{x:0,y:0,z:0},\n" +
         "    accelerationIncludingGravity:{x:0,y:9.81*c,z:-9.81*s},\n" +
         "    rotationRate:{alpha:-rate*s*D,beta:prate*D,gamma:rate*c*D},\n" +
         "    interval:16}))}catch(_){}}\n" +
+        // The view is yaw/pitch from straight ahead: + yaw turns left, + pitch
+        // looks up. On an orbit camera azimuth + turns left and polar pi/2 is level.
+        "function viewApply(y,p,rate,prate){\n" +
+        "  var c=orbitFind();\n" +
+        "  if(orbitLook(c)){\n" +
+        "    try{if(lAz0===null)lAz0=c.getAzimuthalAngle();\n" +
+        "      if(c.enabled!==false){c.setAzimuthalAngle(lAz0+y);\n" +
+        "        c.setPolarAngle(Math.PI/2+p);}}catch(_){}}\n" +
+        "  else lEmit(y,p,rate||0,prate||0);\n" +
+        "  vYaw=y;vPit=p;}\n" +
+        "function centred(){return Math.abs(vYaw)<0.02&&Math.abs(vPit)<0.02;}\n" +
+        // Moves the base view. In LOOK the frame loop eases toward it anyway;
+        // otherwise a short tween, eased out, so a 30 degree step reads as a turn
+        // rather than a cut.
+        "function turnTo(y,p,ms){\n" +
+        "  bYaw=y;bPit=p;\n" +
+        "  if(lookOn)return;\n" +
+        "  cancelAnimationFrame(tw);\n" +
+        "  var y0=vYaw,p0=vPit,t0=performance.now();\n" +
+        "  var st=function(){var k=Math.min(1,(performance.now()-t0)/ms);\n" +
+        "    k=k*(2-k);viewApply(y0+(y-y0)*k,p0+(p-p0)*k);\n" +
+        "    if(k<1)tw=requestAnimationFrame(st);\n" +
+        "    else{tw=0;hover();}};\n" +
+        "  tw=requestAnimationFrame(st);}\n" +
+        "function recentre(){\n" +
+        "  if(lookOn){lRef=null;lYaw0=lYaw;}\n" +
+        "  turnTo(0,0,260);flash('STRAIGHT AHEAD');}\n" +
         "function lStop(){if(lLoop)cancelAnimationFrame(lLoop);lLoop=0;\n" +
         "  if(!curMode){try{if(window.AmbientHost&&AmbientHost.motionOn)\n" +
         "    AmbientHost.motionOn(false)}catch(_){}}}\n" +
+        // Turning is the gyro's rate about the WORLD vertical (rate . up), so any
+        // holding angle works; up/down is pulled toward gravity and cannot drift.
+        // The dead zone GATES rather than subtracts (see the air mouse), and the
+        // output is eased with a 0.1s time constant so hand tremor never reaches
+        // the picture. Up/down is limited to 45 degrees: the content is in front.
         "function lStart(){\n" +
         "  if(lLoop)return;\n" +
         "  try{if(!window.AmbientHost||!AmbientHost.motionOn||\n" +
         "    !AmbientHost.motionOn(true))return;}catch(_){return}\n" +
-        "  lRef=null;lT0=0;lG=null;lYaw0=lYaw;lCtl=null;lCtlAt=0;\n" +
-        "  try{var oc0=orbitFind();if(oc0)lAz0=oc0.getAzimuthalAngle()}catch(_){}\n" +
-        "  var DZ=0.03,CK=0.03,LIM=1.45;\n" +
+        "  lRef=null;lT0=0;lG=null;lYaw0=lYaw;lPit=0;\n" +
+        "  bYaw=vYaw;bPit=vPit;sYaw=vYaw;sPit=vPit;\n" +
+        "  var DZ=0.05,CK=0.03,LIM=0.8,hv=0;\n" +
         "  var wr=function(a){while(a>Math.PI)a-=2*Math.PI;\n" +
         "    while(a<-Math.PI)a+=2*Math.PI;return a};\n" +
         "  var step=function(){\n" +
         "    lLoop=0;\n" +
-        "    if(!lookOn||curMode)return;\n" +
+        "    if(!lookOn)return;\n" +
         "    var m=mRead();\n" +
         "    if(m&&m.on&&m.gx!=null&&(m.ax||m.ay||m.az)){\n" +
         "      var now=performance.now();\n" +
@@ -1942,59 +2081,118 @@ public class MainActivity extends Activity {
         "      else for(var i=0;i<3;i++)lG[i]+=([m.ax,m.ay,m.az][i]-lG[i])*0.12;\n" +
         "      var gl=Math.sqrt(lG[0]*lG[0]+lG[1]*lG[1]+lG[2]*lG[2])||1;\n" +
         "      var uX=lG[0]/gl,uY=lG[1]/gl,uZ=lG[2]/gl;\n" +
-        "      var ang=Math.atan2(uY,uZ);\n" +
-        "      if(lRef===null){lRef=ang;lPit=0;lApply(0,0);}\n" +
+        "      var ang=Math.atan2(uY,uZ),r=0,pr=0;\n" +
+        "      if(lRef===null){lRef=ang;lPit=0;}\n" +
         "      else{\n" +
         "        var wx=m.gx-bx,wy=m.gy-by,wz=m.gz-bz;\n" +
         "        var mag=Math.abs(wx)+Math.abs(wy)+Math.abs(wz);\n" +
         "        if(mag<0.14)still++;else still=0;\n" +
         "        if(still>20){bx+=(m.gx-bx)*0.004;\n" +
         "          by+=(m.gy-by)*0.004;bz+=(m.gz-bz)*0.004;}\n" +
-        "        var r=wx*uX+wy*uY+wz*uZ,pr=wx;\n" +
-        "        if(r>DZ||r<-DZ)lYaw=wr(lYaw+r*dt);else r=0;\n" +
+        "        r=wx*uX+wy*uY+wz*uZ;pr=wx;\n" +
+        "        if(r>DZ||r<-DZ)lYaw+=r*dt;else r=0;\n" +
         "        if(pr>DZ||pr<-DZ)lPit+=pr*dt;else pr=0;\n" +
         "        var q=uY*uY+uZ*uZ;\n" +
         "        if(q>0.25)lPit+=(wr(ang-lRef)-lPit)*CK*q;\n" +
-        "        lPit=Math.max(-LIM,Math.min(LIM,lPit));\n" +
-        "        lApply(r,pr);\n" +
         "      }\n" +
+        "      var ty=bYaw+lYaw-lYaw0;\n" +
+        "      var tp=Math.max(-LIM,Math.min(LIM,bPit+lPit));\n" +
+        "      var k=1-Math.exp(-dt/0.1);\n" +
+        "      sYaw+=(ty-sYaw)*k;sPit+=(tp-sPit)*k;\n" +
+        "      viewApply(sYaw,sPit,r,pr);\n" +
+        // Keep the site's own pointer on the reticle as the scene moves under it.
+        "      if(++hv%6===0)hover();\n" +
         "    }\n" +
         "    lLoop=requestAnimationFrame(step);\n" +
         "  };\n" +
         "  lLoop=requestAnimationFrame(step);\n" +
         "}\n" +
-        "function lookSet(on,auto,quiet){\n" +
-        "  lookOn=on;lookAuto=on&&!!auto;window.__ambLookOn=on;\n" +
+        "function vrPoint(quiet){\n" +
+        "  if(lookOn){lookOn=false;lStop();bYaw=vYaw;bPit=vPit;}\n" +
+        "  if(!curMode)curToggle();\n" +
+        "  draw();\n" +
+        "  if(!quiet)flash('POINT - OK click, hold OK drag, '+\n" +
+        "    '◄► turn, ▲▼ scroll, BACK centre');}\n" +
+        "function vrLook(){\n" +
+        "  if(curMode)curToggle();\n" +
+        "  if(dragOn)dragEnd();\n" +
+        "  lookOn=true;cx=innerWidth/2;cy=innerHeight/2;lStart();draw();\n" +
+        "  flash('LOOK - move the box, OK clicks the middle, shortcut = pointer');}\n" +
+        "function vrSet(on,auto,quiet){\n" +
+        "  if(on===vrOn)return;\n" +
+        "  vrOn=on;vrAuto=on&&!!auto;window.__ambLookOn=on;vrMiss=0;\n" +
         "  if(on){\n" +
-        // Player mode pins the <video> fullscreen - on a 360 page that
-        // is the raw flattened frame, not the view. Put the page back.
         "    if(focusV)exitFocus();\n" +
-        // Cursor mode is remembered per site, so on a site used before it
-        // comes back on by itself - and it owns the box's motion, which
-        // would leave LOOK silently paused. A VR page wants LOOK; one
-        // press of the shortcut still brings the cursor.
+        "    bYaw=bPit=sYaw=sPit=vYaw=vPit=0;var oc=orbitFind();\n" +
+        "    lAz0=null;if(oc)try{lAz0=oc.getAzimuthalAngle()}catch(_){}\n" +
+        "    if(orbitLook(oc))vrPoint();else vrLook();}\n" +
+        "  else{\n" +
+        "    if(lookOn){lookOn=false;lStop();}\n" +
+        "    if(dragOn)dragEnd();\n" +
         "    if(curMode)curToggle();\n" +
-        "    lStart();\n" +
-        "    if(!quiet)flash('LOOK AROUND - turn and tilt the box');}\n" +
-        "  else{lStop();if(!quiet)flash('LOOK OFF');}}\n" +
+        "    draw();if(!quiet)flash('VR CONTROLS OFF');}}\n" +
+        // Auto-off waits for three misses in a row: a scene re-mounting between
+        // two of its own views must not flicker the controls away.
         "function lookPoll(){\n" +
-        "  if(location.href!==lookHref){lookHref=location.href;lookOff=false;}\n" +
-        "  if(lookOn&&!lookAuto)return;\n" +
+        "  if(location.href!==vrHref){vrHref=location.href;vrOff=false;}\n" +
+        "  if(vrNever||vrOff||(vrOn&&!vrAuto))return;\n" +
         "  var d=lookDetect();\n" +
-        "  if(d&&!lookOn&&!lookOff)lookSet(true,true);\n" +
-        "  else if(!d&&lookOn&&lookAuto)lookSet(false,false,true);}\n" +
-        // The shortcut button. One press is the cursor, exactly as before;
-        // a second within 0.7s undoes that and switches LOOK instead - the
-        // same no-timer rule as the double-► skip, so a single press
-        // keeps its immediate response.
+        "  if(d){vrMiss=0;if(!vrOn)vrSet(true,true);}\n" +
+        "  else if(vrOn&&++vrMiss>=3)vrSet(false,false,true);}\n" +
+        // Back: a turned view swings home first, then BACK means the page again.
+        "function vrBack(){if(!vrOn)return false;vSync();\n" +
+        "  if(centred())return false;recentre();return true;}\n" +
+        "function phys(x,y){var vv=window.visualViewport,dpr=window.devicePixelRatio||1;\n" +
+        "  var sc=vv?vv.scale:1,ox=vv?vv.offsetLeft:0,oy=vv?vv.offsetTop:0;\n" +
+        "  return [(x-ox)*sc*dpr,(y-oy)*sc*dpr];}\n" +
+        // Hold OK = a REAL finger on the glass at the dot, moving with it until
+        // OK is released. The wrapper only honours it while OK is physically held.
+        // The finger travels HALF as far as the dot: on the site a 200px drag
+        // turned the view 66 degrees, which is an 8 degree tilt of the box.
+        "var dsx=0,dsy=0,DK=0.5;\n" +
+        "function dragAt(){return phys(dsx+(cx-dsx)*DK,dsy+(cy-dsy)*DK);}\n" +
+        "function dragBegin(){\n" +
+        "  try{var p=phys(cx,cy);dsx=cx;dsy=cy;\n" +
+        "    if(window.AmbientHost&&AmbientHost.dragStart&&\n" +
+        "      AmbientHost.dragStart(p[0],p[1])){dragOn=true;\n" +
+        "      flash('DRAG - move the box, let go of OK');}}catch(_){}}\n" +
+        "function dragMoveTo(){if(!dragOn)return;\n" +
+        "  try{var p=dragAt();AmbientHost.dragMove(p[0],p[1])}catch(_){}}\n" +
+        "function dragEnd(){if(!dragOn)return;dragOn=false;\n" +
+        "  try{var p=dragAt();AmbientHost.dragEnd(p[0],p[1])}catch(_){}\n" +
+        "  setTimeout(vSync,50);}\n" +
+        // A 3D app scrolls its panels from wheel events at the pointer.
+        "function wheelAt(dir,rep){var h=null;\n" +
+        "  try{h=document.elementFromPoint(cx,cy)}catch(_){}\n" +
+        "  if(!h)return;\n" +
+        "  try{h.dispatchEvent(new WheelEvent('wheel',{bubbles:true,\n" +
+        "    cancelable:true,composed:true,view:window,clientX:cx,clientY:cy,\n" +
+        "    deltaY:dir*(rep?60:120),deltaMode:0}))}catch(_){}\n" +
+        "  //! the panel moved under a still pointer: re-aim so its hover follows\n" +
+        "  clearTimeout(wheelAt.t);wheelAt.t=setTimeout(hover,250);}\n" +
+        "function vrKey(ev,k,d){\n" +
+        "  if(d==='left'||d==='right'){\n" +
+        "    if(!ev.repeat)vSync();\n" +
+        "    var s=ev.repeat?0.07:Math.PI/6;\n" +
+        "    turnTo(bYaw+(d==='left'?s:-s),bPit,ev.repeat?60:220);}\n" +
+        "  else if(d)wheelAt(d==='up'?-1:1,ev.repeat===true);\n" +
+        "  else if(!ev.repeat){okDown=true;okHeld=false;clearTimeout(okT);\n" +
+        "    okT=setTimeout(function(){\n" +
+        "      if(okDown&&!okHeld){okHeld=true;if(!lookOn)dragBegin();}},450);}}\n" +
+        // The shortcut button. On a VR page one press switches POINT and LOOK;
+        // elsewhere it is the cursor, as before. A second press within 0.7s
+        // undoes that and switches the VR controls themselves - the same no-timer
+        // rule as the double-right skip, so a single press responds at once.
         "window.__ambientCursor=function(){\n" +
         "  var now=Date.now();\n" +
-        "  if(now-lastRocket<700){lastRocket=0;curToggle();\n" +
-        "    var on=!lookOn;lookOff=!on;\n" +
-        "    try{if(on)localStorage.setItem('__ambLook','1');\n" +
-        "      else localStorage.removeItem('__ambLook')}catch(_){}\n" +
-        "    lookSet(on,false);return true;}\n" +
-        "  lastRocket=now;curToggle();return true;};\n" +
+        "  if(now-lastRocket<700){lastRocket=0;\n" +
+        "    if(vrOn){if(lookOn)vrPoint(true);else vrLook();}else curToggle();\n" +
+        "    var on=!vrOn;vrOff=!on;vrNever=!on;\n" +
+        "    try{localStorage.setItem('__ambLook',on?'1':'0')}catch(_){}\n" +
+        "    vrSet(on,false);return true;}\n" +
+        "  lastRocket=now;\n" +
+        "  if(vrOn){if(lookOn)vrPoint();else vrLook();}else curToggle();\n" +
+        "  return true;};\n" +
         "var focusV=null,fSaved=[],fScroll=0,lastOk=0,loadAt=Date.now(),fbT=0;\n" +
         "function fSet(el,css){fSaved.push([el,el.getAttribute('style')]);\n" +
         "  el.style.cssText+=';'+css;}\n" +
@@ -2034,10 +2232,10 @@ public class MainActivity extends Activity {
         "  fSaved=[];focusV=null;scrub=null;bar().style.display='none';\n" +
         "  try{scrollTo(0,fScroll)}catch(_){}\n" +
         "  draw();flash('PAGE');return true;}\n" +
-        "window.__ambientBack=function(){return exitFocus();};\n" +
+        "window.__ambientBack=function(){return exitFocus()||vrBack();};\n" +
         "document.addEventListener('playing',function(e){var v=e.target;\n" +
         "  if(focusV||!v||(v.tagName||'').toUpperCase()!=='VIDEO')return;\n" +
-        "  if(lookOn||lookDetect())return;\n" +
+        "  if(vrOn||lookDetect())return;\n" +
         "  var now=Date.now();\n" +
         "  if(now-lastOk>3000&&now-loadAt>10000)return;\n" +
         "  if(v.muted)return;\n" +
@@ -2057,7 +2255,8 @@ public class MainActivity extends Activity {
         "document.addEventListener('keyup',function(ev){\n" +
         "  if(ev.key!=='Enter'||!okDown)return;\n" +
         "  okDown=false;clearTimeout(okT);\n" +
-        "  if(curMode&&!okHeld&&!scrub)clickAt();\n" +
+        "  if(vrOn){if(okHeld)dragEnd();else clickAt();}\n" +
+        "  else if(curMode&&!okHeld&&!scrub)clickAt();\n" +
         "  ev.preventDefault();ev.stopPropagation();\n" +
         "},true);\n" +
         "document.addEventListener('keydown',function(ev){\n" +
@@ -2068,6 +2267,8 @@ public class MainActivity extends Activity {
         "  if(k==='Enter'&&!ev.repeat)lastOk=Date.now();\n" +
         "  if(focusV&&!focusV.isConnected)exitFocus();\n" +
         "  if(focusV&&!typing()){focusKey(k,d,ev.repeat===true);\n" +
+        "    ev.preventDefault();ev.stopPropagation();return;}\n" +
+        "  if(vrOn&&!typing()){vrKey(ev,k,d);\n" +
         "    ev.preventDefault();ev.stopPropagation();return;}\n" +
         "  if(curMode&&!typing()){\n" +
         "    if(scrub){\n" +
@@ -2172,7 +2373,7 @@ public class MainActivity extends Activity {
         "},400);\n" +
         // LOOK switched on by hand is remembered for the site.
         "try{if(localStorage.getItem('__ambLook')==='1')\n" +
-        "  setTimeout(function(){lookSet(true,false)},600);}catch(_){}\n" +
+        "  setTimeout(function(){vrSet(true,false)},600);}catch(_){}\n" +
         "})();";
 
 
@@ -2471,6 +2672,7 @@ public class MainActivity extends Activity {
                 // film was playing natively, and nothing would ever close
                 // the layer. It would sit over the cockpit for good.
                 if (nv != null) nv.stopNow();
+                dragging = false;   // that finger belonged to the old page
                 super.onPageStarted(v, url, f);
                 // As early as a page can be reached without androidx -
                 // usually ahead of its own scripts, which is what lets
@@ -2822,6 +3024,11 @@ public class MainActivity extends Activity {
         if (k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER
                 || k == KeyEvent.KEYCODE_NUMPAD_ENTER) {
             okKeyAt = SystemClock.uptimeMillis();
+            if (ev.getAction() == KeyEvent.ACTION_DOWN) okDownNow = true;
+            else if (ev.getAction() == KeyEvent.ACTION_UP) {
+                okDownNow = false;
+                endDrag();      // before the page hears the key-up
+            }
         }
         return super.dispatchKeyEvent(ev);
     }

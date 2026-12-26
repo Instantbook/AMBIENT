@@ -585,51 +585,87 @@ the sign-in app — pick it with "always".
 - The process binds to the Wi-Fi network only when it is not already the default (as
   CaptivePortalLogin does), and unbinds on validation, loss, or returning home.
 
-### LOOK — the box steers 360 / VR pages
+### VR controls — POINT and LOOK on 360 / VR pages
 
 **The glasses have no sensors** (confirmed by the user); the LSM6DSR is in the handheld box. So
-this is magic-window steering, not head tracking: point the box left/right to turn, tilt its
-nose up/down to look up/down. Roll is ignored so the horizon stays level.
+nothing here is head tracking.
 
-A page cannot read this IMU (uncalibrated-only, see the air mouse), so `LOOK_HOOK` +
-`SPATIAL_NAV` in `MainActivity` synthesise what a phone held upright would send —
-`deviceorientation` (alpha = turn, beta = 90 + pitch, gamma 0) and a consistent `devicemotion`
-— from the same `AmbientHost.motion()` poll. Turning is the gyro rate about the *world*
-vertical (rate · gravity), so any holding angle works; pitch is pulled toward gravity and
-cannot drift. Math checked by running the real functions against a simulated box.
+**The first version was wrong, and the user said why.** It had the box steer the view all the
+time: hard to control, and it swung the page's main panel off the glasses. On a headset-style
+app the content is panels *in front of you*, and the job is pointing at them, not looking around.
+So a VR page now gets two modes:
 
+| | box | OK | hold OK | ◄► | ▲▼ | BACK | shortcut |
+|---|---|---|---|---|---|---|---|
+| **POINT** (default on a 3D app) | moves the dot; the view holds still, centred | click at the dot | real finger drag at the dot (scroll a list; on empty space, turn the view the site's way) | turn 30° (held: smooth) | wheel-scroll the panel under the dot | swing back to straight ahead, then the page's BACK | → LOOK |
+| **LOOK** (default on a plain 360 viewer) | turns the view, eased, dead zone | click the reticle in the middle | — | turn 30° | scroll | straight ahead | → POINT |
+
+Two quick shortcut presses switch the VR controls off/on by hand (the second undoes the first,
+the double-► rule); that choice is remembered per site in its own localStorage (`__ambLook`
+`'1'`/`'0'` — `'0'` also stops auto-detect there).
+
+- **Detection, no per-URL setting:** a page that subscribes to the orientation sensor *and*
+  draws a canvas over 40% of the screen; a known viewer's markers (A-Frame, Pannellum, krpano,
+  Marzipano, Photo Sphere Viewer, YouTube's spherical player); or a react-three-fiber
+  OrbitControls whose camera stands inside the scene (target ≤ 1.5 away, or inverted drag).
+  A listener alone is not enough — ad scripts listen too. Auto-off needs three misses in a row.
 - **Headset-first sites never read the sensor.** The site this was built for is a
-  react-three-fiber WebXR app; without a headset it falls back to drei `OrbitControls`
-  (inverted `rotateSpeed`, target 1m ahead of the camera), and none of its chunks contain
-  orientation code. Synthetic pointer drags cannot drive OrbitControls (`setPointerCapture`
-  throws on a fake pointerId), so `LOOK_HOOK` registers a minimal **React DevTools hook** to
-  catch committed roots; LOOK finds the r3f store (`root.containerInfo.getState`) and the
-  OrbitControls in its fiber tree, and calls `setAzimuthalAngle` / `setPolarAngle`
-  directly (azimuth + = turn left, polar = π/2 + pitch). Verified on the device: a
-  simulated 28° turn moved the camera 29.1°, a 20° tilt 18.7°.
-- **No per-URL setting.** It switches itself on when a page subscribes to the orientation
-  sensor *and* draws a canvas over 40% of the screen, carries a known viewer's markers
-  (A-Frame, Pannellum, krpano, Marzipano, Photo Sphere Viewer, YouTube's spherical player),
-  or has an OrbitControls whose camera sits inside the scene (target ≤ 1.5 away, or
-  inverted drag). A listener alone is not enough — ad scripts listen too.
-- **LOOK switching on turns a remembered cursor off.** Cursor mode is restored per site and
-  owns the box's motion, so it silently paused LOOK on the first real test.
-- Testing without moving the box: over CDP, replace `window.AmbientHost` with a wrapper
-  whose `motion()` adds a fake `gz`/`gx`, and read the camera. The A-Frame panorama example
-  (`aframe.io/aframe/examples/boilerplate/panorama/`) is a neutral orientation-path page.
-- **Shortcut button: one press = cursor (unchanged), two quick presses = LOOK on/off.** The
-  second press undoes the first, the same no-timer rule as the double-► skip. Hand-on is
-  remembered per site (`__ambLook` in that site's localStorage). Cursor pauses LOOK; leaving
-  the cursor resumes it recentred (view level, box's current angle is the new neutral).
+  react-three-fiber WebXR app that falls back to drei `OrbitControls` (inverted
+  `rotateSpeed`, target 1m ahead) and contains no orientation code. `LOOK_HOOK` registers a
+  minimal **React DevTools hook** to catch committed roots; the page script finds the r3f store
+  (`root.containerInfo.getState`) and the OrbitControls in its fiber tree and calls
+  `setAzimuthalAngle` / `setPolarAngle` (azimuth + = left, polar = π/2 + pitch). Its
+  `.enabled` flickers off while the site drags something, so detection ignores it and writes
+  skip it. Orientation viewers get synthesised `deviceorientation` (alpha = turn, beta = 90 +
+  pitch) plus a consistent `devicemotion`, as a phone held upright would send.
+- **A 3D app raycasts its pointer from `pointermove`**, never from mouse events, so the
+  cursor's `hover()` now fires a synthetic `pointermove` too, and a click refreshes it first.
+  Without that a click on the canvas lands wherever the site's pointer last was.
+- **The drag is a real touch, gated natively.** Synthetic pointer drags cannot drive
+  OrbitControls (`setPointerCapture` throws on a fake pointerId). `dragStart/dragMove` are
+  honoured only while OK is *physically* held (`okDownNow`, tracked in `dispatchKeyEvent`),
+  and the wrapper lifts the finger itself on OK's key-up, before the page hears it.
+  The finger travels **half** as far as the dot (`DK`): on the site a 200px real drag turned
+  the view 66°, which is an 8° tilt of the box.
+- **The view is read back, not remembered.** The site turns the camera itself on a drag, and
+  BACK trusting its own last write read a dragged-away view as centred and *left the room*;
+  ◄ jumped to 30° instead of turning on from 66°. `vSync()` reads the real angles before
+  every turn and BACK. `orbitFind()` rescans every 3s even once found, since opening a room
+  can mount a new control, and a new control's starting angle is its straight ahead.
+- **A busy page turns a tap into a long press.** Chromium will not hand the page the finger-up
+  until it has answered the finger-down, so on the splash, with the 3D scene still building,
+  the up of a 60ms tap arrived **2.4s late**: the browser called it a long press, selected
+  "Enter" with the Copy/Share bar and cancelled the click. For 4s after one of our taps, and
+  all through a held drag, `selectstart` and `contextmenu` are refused, and a tap that became
+  a long press is finished with a click at the same spot. This applies on every page, not
+  just VR ones. It is intermittent (first OK after a load), so a clean run proves nothing.
+- **LOOK's feel:** turning is the gyro rate about the world vertical (any holding angle
+  works), the dead zone (0.05 rad/s) gates rather than subtracts, output is eased with a 0.1s
+  time constant, and up/down stops at 45°. Pitch is pulled toward gravity and cannot drift.
 - **`LOOK_HOOK` runs from `onPageStarted`** (and again ahead of SPATIAL_NAV) so it usually
   wraps the viewer's `addEventListener`. It drops Chromium's own all-null orientation event,
-  which otherwise tells a viewer "no gyro" and switches the feature off, and drops every
-  trusted one while LOOK runs. Listeners registered before it still get LOOK's events.
-- Player mode (pinning a playing `<video>` fullscreen) is skipped on a LOOK page: on a 360
-  page that video is the raw flattened frame.
+  which tells a viewer "no gyro", and every trusted one while VR controls run.
+- VR controls turn a remembered cursor off on entry: cursor mode is restored per site and
+  owned the box's motion, which silently paused the first version. Player mode is skipped on
+  a VR page — there the playing `<video>` is the raw flattened frame.
+- **Testing without the box:** `vr_sim.js`-style — run `LOOK_HOOK` + `SPATIAL_NAV` in jsdom
+  against a fake OrbitControls, a fake `AmbientHost` IMU and synthetic keys (32 checks). On
+  the device over CDP, wrap `window.AmbientHost` in a Proxy whose `motion()` adds fake values,
+  and read the camera. POINT's dot is **tilt**, read from gravity, so fake `ax` (not a gyro
+  rate, which the gravity filter pulls back) and wait ~3s for it to settle before clicking:
+  a click sent early landed on the next tile. `adb shell input swipe` is a real drag for
+  testing how a site answers one; a held OK cannot be faked, because `sendevent` to the
+  remote's device is refused by SELinux. The A-Frame panorama example
+  (`aframe.io/aframe/examples/boilerplate/panorama/`) is a neutral orientation-path page.
+- **Verified on the device** (the site this was built for): splash button clicked, the site's
+  hover follows the dot, OK on a tile opens the room, ▼ scrolls the grid, ◄ turns 30° and
+  brings the side menu into view, BACK recentres after a drag and then goes back a page,
+  room → BACK → grid.
+- Build note: `MSYS_NO_PATHCONV=1` (needed for `adb shell` paths under Git Bash) **breaks
+  `app/build.sh`** (`res.zip: cannot find the file`), and makes adb read `/tmp/...` literally.
+  Set it only around adb shell calls.
 - **Limits:** WebXR "Enter VR" is not in WebView at all; events reach the top frame only, so
-  an embedded cross-origin 360 player may not respond; a viewer that only enables gyro for a
-  mobile user agent will not use it.
+  an embedded cross-origin 360 player may not respond.
 
 ### The reader, and reading the source file before blaming the renderer
 
