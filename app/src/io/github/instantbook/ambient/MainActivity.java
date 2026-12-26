@@ -2111,8 +2111,8 @@ public class MainActivity extends Activity {
         "  if(lookOn){lookOn=false;lStop();bYaw=vYaw;bPit=vPit;}\n" +
         "  if(!curMode)curToggle();\n" +
         "  draw();\n" +
-        "  if(!quiet)flash('POINT - OK click, hold OK drag, '+\n" +
-        "    '◄► turn, ▲▼ scroll, BACK centre');}\n" +
+        "  if(!quiet)flash('POINT - OK click, ▲▼ scroll, ◄► turn (in a room: '+\n" +
+        "    'previous / next), hold OK + move to scroll or turn');}\n" +
         "function vrLook(){\n" +
         "  if(curMode)curToggle();\n" +
         "  if(dragOn)dragEnd();\n" +
@@ -2135,32 +2135,158 @@ public class MainActivity extends Activity {
         // two of its own views must not flicker the controls away.
         "function lookPoll(){\n" +
         "  if(location.href!==vrHref){vrHref=location.href;vrOff=false;}\n" +
+        "  if(vrOn){nagHide();feedCheck();}\n" +
         "  if(vrNever||vrOff||(vrOn&&!vrAuto))return;\n" +
         "  var d=lookDetect();\n" +
         "  if(d){vrMiss=0;if(!vrOn)vrSet(true,true);}\n" +
         "  else if(vrOn&&++vrMiss>=3)vrSet(false,false,true);}\n" +
         // Back: a turned view swings home first, then BACK means the page again.
+        // Facing forward in a room, BACK is the room's "All Models" - history
+        // back would step through every model Next visited before reaching it.
+        // The list opens OVER the room (the address does not change), and
+        // pressing All Models again leaves it open - so BACK alternates: the
+        // next BACK presses the list's own "back to the model" button. Nothing
+        // the page exposes says whether the list is open (its panel is built
+        // outside React), so this remembers what BACK last did in this room;
+        // a list opened or closed with the dot costs at most one extra press.
+        "var allShown=false,allPath='';\n" +
         "function vrBack(){if(!vrOn)return false;vSync();\n" +
-        "  if(centred())return false;recentre();return true;}\n" +
+        "  if(!centred()){recentre();return true;}\n" +
+        "  var b=siteBtn(ALL_RE);if(!b)return false;\n" +
+        "  if(allShown&&allPath===location.pathname){allShown=false;\n" +
+        "    var c=siteBtn(/BackToModel$/);\n" +
+        "    if(c){press(c,'BACK TO THE MODEL');return true;}}\n" +
+        "  press(b,'ALL MODELS');allShown=true;allPath=location.pathname;\n" +
+        "  return true;}\n" +
         "function phys(x,y){var vv=window.visualViewport,dpr=window.devicePixelRatio||1;\n" +
         "  var sc=vv?vv.scale:1,ox=vv?vv.offsetLeft:0,oy=vv?vv.offsetTop:0;\n" +
         "  return [(x-ox)*sc*dpr,(y-oy)*sc*dpr];}\n" +
         // Hold OK = a REAL finger on the glass at the dot, moving with it until
         // OK is released. The wrapper only honours it while OK is physically held.
-        // The finger travels HALF as far as the dot: on the site a 200px drag
-        // turned the view 66 degrees, which is an 8 degree tilt of the box.
-        "var dsx=0,dsy=0,DK=0.5;\n" +
+        // react-three-fiber stores reachable through the React hook.
+        "function r3fStores(){var a=[];\n" +
+        "  try{if(window.__ambRoots)__ambRoots.forEach(function(r){\n" +
+        "    var c=r.containerInfo;if(!c||!c.getState)return;\n" +
+        "    var s=c.getState();if(s&&s.scene)a.push(s);});}catch(_){}\n" +
+        "  return a;}\n" +
+        // Hold OK on an ORBIT page (a 3D app): the first clear move decides.
+        // UP/DOWN scrolls what is under the dot - wheel events at the spot OK
+        // went down, grabbed like a touchscreen; LEFT/RIGHT turns the view.
+        // A real finger drag there only ever turned the scene (the site's orbit
+        // takes every touch), so the user could move the picture but never the
+        // list - and the site gives no reliable way to tell a panel from empty
+        // space (its pointer is its own, and see-through planes sit in front of
+        // the video), so the hand says which it means instead of a guess.
+        // Elsewhere hold OK is a real finger drag. Its finger travels HALF as
+        // far as the dot: a 200px drag turned the site 66 degrees (8 degrees of
+        // box); the turn here matches that rate.
+        "var dsx=0,dsy=0,DK=0.5,dMode=0,dOrb=false,dLastY=0,dAz0=0;\n" +
+        "var WK=2.5,TK=0.0029,DLOCK=12;\n" +
         "function dragAt(){return phys(dsx+(cx-dsx)*DK,dsy+(cy-dsy)*DK);}\n" +
         "function dragBegin(){\n" +
-        "  try{var p=phys(cx,cy);dsx=cx;dsy=cy;\n" +
+        "  dsx=cx;dsy=cy;dLastY=cy;dMode=0;\n" +
+        "  if(orbitLook(orbitFind())){vSync();dAz0=bYaw;dOrb=true;dragOn=true;\n" +
+        "    flash('HOLDING - move up/down to scroll, left/right to turn');return;}\n" +
+        "  dOrb=false;\n" +
+        "  try{var p=phys(cx,cy);\n" +
         "    if(window.AmbientHost&&AmbientHost.dragStart&&\n" +
         "      AmbientHost.dragStart(p[0],p[1])){dragOn=true;\n" +
         "      flash('DRAG - move the box, let go of OK');}}catch(_){}}\n" +
         "function dragMoveTo(){if(!dragOn)return;\n" +
+        "  if(dOrb){var dx=cx-dsx,dy=cy-dsy;\n" +
+        "    if(!dMode&&Math.max(Math.abs(dx),Math.abs(dy))>DLOCK)\n" +
+        "      dMode=Math.abs(dy)>Math.abs(dx)?1:2;\n" +
+        "    if(dMode===1){var w=dLastY-cy;\n" +
+        "      if(Math.abs(w)>=1){wheelRaw(dsx,dsy,w*WK);dLastY=cy;}}\n" +
+        "    else if(dMode===2){bYaw=dAz0+dx*TK;viewApply(bYaw,bPit);}\n" +
+        "    return;}\n" +
         "  try{var p=dragAt();AmbientHost.dragMove(p[0],p[1])}catch(_){}}\n" +
         "function dragEnd(){if(!dragOn)return;dragOn=false;\n" +
+        "  if(dOrb){dOrb=false;dMode=0;hover();return;}\n" +
         "  try{var p=dragAt();AmbientHost.dragEnd(p[0],p[1])}catch(_){}\n" +
         "  setTimeout(vSync,50);}\n" +
+        "function wheelRaw(x,y,dy){var h=null;\n" +
+        "  try{h=document.elementFromPoint(x,y)}catch(_){}\n" +
+        "  if(!h)return;\n" +
+        "  try{h.dispatchEvent(new WheelEvent('wheel',{bubbles:true,\n" +
+        "    cancelable:true,composed:true,view:window,clientX:x,clientY:y,\n" +
+        "    deltaY:dy,deltaMode:0}))}catch(_){}}\n" +
+        // A page's own buttons, pressed by name. A 3D app's buttons are not DOM
+        // elements, but its React tree still holds them with their props; the
+        // site this was built for names every one (e.g. ...NextModel). Only a
+        // mounted, displayed button counts, so a page without one falls through.
+        "function siteBtn(re){var hit=null;\n" +
+        "  try{if(window.__ambRoots)__ambRoots.forEach(function(r){\n" +
+        "    if(hit)return;var st=[r.current],n=0;\n" +
+        "    while(st.length&&n++<40000){var f=st.pop();if(!f)continue;\n" +
+        "      var p=f.memoizedProps;\n" +
+        "      if(p&&typeof p.name==='string'&&typeof p.onClick==='function'&&\n" +
+        "        p.display!=='none'&&re.test(p.name)){hit=p;return;}\n" +
+        "      st.push(f.child,f.sibling);}});}catch(_){}\n" +
+        "  return hit;}\n" +
+        "function press(p,label){\n" +
+        "  try{p.onClick({stopPropagation:function(){},nativeEvent:{}})}catch(_){}\n" +
+        "  flash(label);}\n" +
+        "var NEXT_RE=/Next(Model|Video)$/,PREV_RE=/Prev(ious)?(Model|Video)$/;\n" +
+        "var ALL_RE=/AllModels$/;\n" +
+        // A headset app on a browser without WebXR shows a standing "not seeing
+        // it in VR? use a supported headset" banner. Nothing here can satisfy it
+        // (WebView has no navigator.xr), so while VR controls run it is hidden -
+        // as is the mouse hint beside it ("left-click & drag to look around"),
+        // which describes controls this remote does not have.
+        "var NAG_RE=/supported headsets?|not seeing it in vr|no vr (device|headset)|drag to look around/i;\n" +
+        "function nagHide(){if(!document.body)return;\n" +
+        "  try{var w=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT),n;\n" +
+        "    while((n=w.nextNode())){if(!NAG_RE.test(n.nodeValue))continue;\n" +
+        "      var e=n.parentElement;\n" +
+        "      while(e&&e!==document.body){var ps=getComputedStyle(e).position;\n" +
+        "        if(ps==='fixed'||ps==='absolute'){\n" +
+        "          e.style.setProperty('display','none','important');break;}\n" +
+        "        e=e.parentElement;}}}catch(_){}}\n" +
+        // The picture went BLACK about a minute into a room, with the stream
+        // healthy: frames decoded fine (a 2D copy had the picture, a fresh WebGL
+        // upload too), but the site's three.js VideoTexture had stopped at one
+        // version. It refreshes only from requestVideoFrameCallback, and on this
+        // box that callback chain dies - the decoder drops ~70% of 2880x1440
+        // frames. So any video texture that stalls while its video plays is
+        // refreshed here every frame until the callbacks come back by themselves.
+        // Some rooms offer ONE VR feed, 2160p at 60fps (from a 5760x2880
+        // camera), and this box cannot decode it: the site gives up with
+        // "couldn't load stream" and empties the <video>. The same room's flat
+        // feed (1080p/720p) plays fine on a curved screen. So when a VR page's
+        // video stays failed for 3s, the page's own 2D/3D toggle is pressed and
+        // its refresh-stream button after it - once per room, so a feed that
+        // fails in 2D as well is not flipped back and forth.
+        "var feedBad=0,feedDone={};\n" +
+        "function feedCheck(){\n" +
+        "  var v=document.querySelector('video');\n" +
+        "  if(!v||!(v.error||v.networkState===3)){feedBad=0;return;}\n" +
+        "  if(++feedBad<3||feedDone[location.pathname])return;\n" +
+        "  var t=siteBtn(/Force2D/);if(!t)return;\n" +
+        "  feedDone[location.pathname]=1;press(t,'VR FEED TOO BIG FOR THIS BOX - PLAYING 2D');\n" +
+        "  setTimeout(function(){var r=siteBtn(/RefreshStream/);\n" +
+        "    if(r)try{r.onClick({stopPropagation:function(){},nativeEvent:{}})}\n" +
+        "    catch(_){}},400);}\n" +
+        "var vtx=[],vtxAt=0;\n" +
+        "function vtKeep(){\n" +
+        "  if(!window.__ambRoots||!__ambRoots.size)return;\n" +
+        "  var now=performance.now();\n" +
+        "  if(now-vtxAt>3000){vtxAt=now;vtx=[];\n" +
+        "    r3fStores().forEach(function(s){try{s.scene.traverse(function(o){\n" +
+        "      var m=o.material;if(!m)return;\n" +
+        "      (Array.isArray(m)?m:[m]).forEach(function(mm){var t=mm&&mm.map;\n" +
+        "        if(t&&t.isVideoTexture&&t.image&&vtx.indexOf(t)<0)vtx.push(t);});\n" +
+        "    })}catch(_){}});}\n" +
+        "  vtx.forEach(function(t){var v=t.image;\n" +
+        "    if(v.paused||v.readyState<2){t.__ambK=false;t.__ambV=t.version;\n" +
+        "      t.__ambT=now;return;}\n" +
+        "    if(t.__ambK){if(t.version!==t.__ambV){t.__ambK=false;t.__ambT=now;}\n" +
+        "      else t.needsUpdate=true;\n" +
+        "      t.__ambV=t.version;return;}\n" +
+        "    if(t.version!==t.__ambV){t.__ambV=t.version;t.__ambT=now;}\n" +
+        "    else if(now-t.__ambT>300){t.__ambK=true;t.needsUpdate=true;\n" +
+        "      t.__ambV=t.version;}});}\n" +
+        "setInterval(function(){try{vtKeep()}catch(_){}},33);\n" +
         // A 3D app scrolls its panels from wheel events at the pointer.
         "function wheelAt(dir,rep){var h=null;\n" +
         "  try{h=document.elementFromPoint(cx,cy)}catch(_){}\n" +
@@ -2170,8 +2296,16 @@ public class MainActivity extends Activity {
         "    deltaY:dir*(rep?60:120),deltaMode:0}))}catch(_){}\n" +
         "  //! the panel moved under a still pointer: re-aim so its hover follows\n" +
         "  clearTimeout(wheelAt.t);wheelAt.t=setTimeout(hover,250);}\n" +
+        // On a page with its own Previous / Next buttons (a model's room) the
+        // user wants those far more than a 30 degree turn - they are the two
+        // most used controls there - so left/right press them, once per press
+        // (a held key does not race through the list). Turning there is still
+        // hold OK and move, or LOOK.
         "function vrKey(ev,k,d){\n" +
         "  if(d==='left'||d==='right'){\n" +
+        "    var sb=siteBtn(d==='left'?PREV_RE:NEXT_RE);\n" +
+        "    if(sb){if(!ev.repeat)press(sb,d==='left'?'◄ PREVIOUS':'NEXT ►');\n" +
+        "      return;}\n" +
         "    if(!ev.repeat)vSync();\n" +
         "    var s=ev.repeat?0.07:Math.PI/6;\n" +
         "    turnTo(bYaw+(d==='left'?s:-s),bPit,ev.repeat?60:220);}\n" +

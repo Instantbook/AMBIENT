@@ -597,7 +597,7 @@ So a VR page now gets two modes:
 
 | | box | OK | hold OK | ◄► | ▲▼ | BACK | shortcut |
 |---|---|---|---|---|---|---|---|
-| **POINT** (default on a 3D app) | moves the dot; the view holds still, centred | click at the dot | real finger drag at the dot (scroll a list; on empty space, turn the view the site's way) | turn 30° (held: smooth) | wheel-scroll the panel under the dot | swing back to straight ahead, then the page's BACK | → LOOK |
+| **POINT** (default on a 3D app) | moves the dot; the view holds still, centred | click at the dot | then move: up/down = scroll (wheel at that spot), sideways = turn | turn 30° (held: smooth); **in a room: previous / next model** | wheel-scroll the panel under the dot | swing back to straight ahead; **in a room: All Models, then back to the model**; else the page's BACK | → LOOK |
 | **LOOK** (default on a plain 360 viewer) | turns the view, eased, dead zone | click the reticle in the middle | — | turn 30° | scroll | straight ahead | → POINT |
 
 Two quick shortcut presses switch the VR controls off/on by hand (the second undoes the first,
@@ -621,12 +621,45 @@ the double-► rule); that choice is remembered per site in its own localStorage
 - **A 3D app raycasts its pointer from `pointermove`**, never from mouse events, so the
   cursor's `hover()` now fires a synthetic `pointermove` too, and a click refreshes it first.
   Without that a click on the canvas lands wherever the site's pointer last was.
-- **The drag is a real touch, gated natively.** Synthetic pointer drags cannot drive
-  OrbitControls (`setPointerCapture` throws on a fake pointerId). `dragStart/dragMove` are
-  honoured only while OK is *physically* held (`okDownNow`, tracked in `dispatchKeyEvent`),
-  and the wrapper lifts the finger itself on OK's key-up, before the page hears it.
-  The finger travels **half** as far as the dot (`DK`): on the site a 200px real drag turned
-  the view 66°, which is an 8° tilt of the box.
+- **Hold OK on a 3D app: the first clear move decides** (12px). Up/down sends wheel events at
+  the spot OK went down; sideways turns the view directly (same rate a real drag had: 200px →
+  33°). It used to be a real finger drag, and on the site that only ever turned the scene —
+  its orbit takes every touch — so the channel list could not be scrolled by hand. Telling a
+  panel from empty space was tried and abandoned: the site runs its own pointer system
+  (r3f's `internal.hovered` stays empty), its panels are built outside React, and
+  see-through planes sit in front of the video, so a raycast cannot tell either.
+- **Elsewhere the drag is a real touch, gated natively.** Synthetic pointer drags cannot
+  drive OrbitControls (`setPointerCapture` throws on a fake pointerId). `dragStart/dragMove`
+  are honoured only while OK is *physically* held (`okDownNow`, tracked in
+  `dispatchKeyEvent`), and the wrapper lifts the finger itself on OK's key-up. The finger
+  travels **half** as far as the dot (`DK`).
+- **A 3D app's buttons are pressed by name.** They are not DOM elements, but its React tree
+  holds them with their props, and this site names every one (`…PrevModel`, `…NextModel`,
+  `…AllModels`, `…BackToModel`, `Force2DModeToggle`, `RefreshStreamButton`). `siteBtn(re)`
+  finds a mounted, displayed one and calls its `onClick`. The handlers ignore their argument.
+  The list opens *over* the room (same address) and All Models pressed again leaves it open,
+  so BACK alternates, remembering what it did last in this room — nothing exposed says
+  whether the list is open.
+- **The site's standing banners are hidden** while VR controls run: "not seeing it in VR?
+  use a supported headset" (body class `not-supported`, from `navigator.xr` being absent —
+  nothing can satisfy it) and the "left-click & drag to look around" hint. Matched by text
+  (`NAG_RE`), hiding the nearest absolutely/fixed positioned ancestor.
+- **Black picture with a healthy stream.** About a minute into a room the picture went black
+  while the `<video>` played on: a 2D copy of the frame had the picture, a fresh WebGL upload
+  too, but the site's three.js `VideoTexture` was stuck at one `version`. It refreshes only
+  from `requestVideoFrameCallback`, and that chain dies on this box (the decoder drops ~70%
+  of 2880×1440 frames). `vtKeep()` finds every VideoTexture in the r3f scenes and sets
+  `needsUpdate` each frame while one is stalled and its video playing, and stops as soon as
+  the callbacks advance it themselves.
+- **Feeds this box cannot decode.** Each room publishes its own feeds (the site's broadcast
+  API: `vrSettings.presets`, `settings.presets`). Some offer ONE VR feed, 2160p at 60fps from
+  a 5760×2880 camera; the box cannot decode it and the site shows "couldn't load stream" and
+  empties the `<video>`. The same room's flat feed (1080p/720p) plays fine on a curved screen.
+  `feedCheck()`: a VR page's video failed for 3s → press the 2D toggle, then the refresh
+  button (switching alone does not restart a dead player), once per room. The default
+  quality is Auto, which lets ABR climb to 4K on a fast link; the site's own saved Quality
+  preference (`localStorage.resolutionSettings`, `selectedHeight`) was set to 1440 on the
+  device — a site setting, not app code, so a wipe of the app's data resets it.
 - **The view is read back, not remembered.** The site turns the camera itself on a drag, and
   BACK trusting its own last write read a dragged-away view as centred and *left the room*;
   ◄ jumped to 30° instead of turning on from 66°. `vSync()` reads the real angles before
@@ -649,7 +682,7 @@ the double-► rule); that choice is remembered per site in its own localStorage
   owned the box's motion, which silently paused the first version. Player mode is skipped on
   a VR page — there the playing `<video>` is the raw flattened frame.
 - **Testing without the box:** `vr_sim.js`-style — run `LOOK_HOOK` + `SPATIAL_NAV` in jsdom
-  against a fake OrbitControls, a fake `AmbientHost` IMU and synthetic keys (32 checks). On
+  against a fake OrbitControls, a fake `AmbientHost` IMU and synthetic keys (44 checks). On
   the device over CDP, wrap `window.AmbientHost` in a Proxy whose `motion()` adds fake values,
   and read the camera. POINT's dot is **tilt**, read from gravity, so fake `ax` (not a gyro
   rate, which the gravity filter pulls back) and wait ~3s for it to settle before clicking:
