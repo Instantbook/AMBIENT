@@ -1534,6 +1534,28 @@ public class MainActivity extends Activity {
         "else if(typeof h.onCommitFiberRoot==='function'){\n" +
         "  var oc=h.onCommitFiberRoot;h.onCommitFiberRoot=function(i,root){\n" +
         "    R.add(root);return oc.apply(this,arguments)};}\n" +
+        // Half the frames, while VR controls run. A 3D app copies each
+        // video frame into its scene from requestVideoFrameCallback; at
+        // 60fps that copying held the decoder's buffers until the queue
+        // ran dry and WebGL died (white screen, sound playing). Each
+        // callback is now delivered at most every 30ms - every second
+        // frame of a 60fps feed, every frame of a 30fps one - and a
+        // skipped frame re-arms it for the next. Tracked per callback,
+        // so two listeners on one video do not starve each other.
+        "var VP=window.HTMLVideoElement&&HTMLVideoElement.prototype;\n" +
+        "if(VP&&VP.requestVideoFrameCallback&&!VP.__ambRv){\n" +
+        "  var rv=VP.requestVideoFrameCallback,cv=VP.cancelVideoFrameCallback,\n" +
+        "    nid=0,M=new Map(),L=new WeakMap();VP.__ambRv=1;\n" +
+        "  VP.requestVideoFrameCallback=function(cb){var v=this,id=++nid;\n" +
+        "    var st=function(now,meta){\n" +
+        "      if(window.__ambLookOn&&typeof cb==='function'){\n" +
+        "        var l=L.get(cb)||0;\n" +
+        "        if(now-l<30){M.set(id,rv.call(v,st));return;}\n" +
+        "        L.set(cb,now);}\n" +
+        "      M.delete(id);return cb.call(v,now,meta);};\n" +
+        "    M.set(id,rv.call(v,st));return id;};\n" +
+        "  VP.cancelVideoFrameCallback=function(id){var n=M.get(id);\n" +
+        "    M.delete(id);if(n!=null&&cv)return cv.call(this,n);};}\n" +
         "})();";
 
     private static final String SPATIAL_NAV =
