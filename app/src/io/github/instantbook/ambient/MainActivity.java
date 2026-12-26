@@ -2277,16 +2277,48 @@ public class MainActivity extends Activity {
         "      (Array.isArray(m)?m:[m]).forEach(function(mm){var t=mm&&mm.map;\n" +
         "        if(t&&t.isVideoTexture&&t.image&&vtx.indexOf(t)<0)vtx.push(t);});\n" +
         "    })}catch(_){}});}\n" +
+        "  //! Only a NEW frame is copied. Copying every tick whether or not one had\n" +
+        "  //! arrived held the decoder's hardware buffers: after minutes of a 1440p60\n" +
+        "  //! room the reader queue ran dry (\"no buffers currently available\"), the\n" +
+        "  //! copy failed as GL_OUT_OF_MEMORY and Chromium dropped the whole WebGL\n" +
+        "  //! context - a white screen with the sound still playing.\n" +
         "  vtx.forEach(function(t){var v=t.image;\n" +
         "    if(v.paused||v.readyState<2){t.__ambK=false;t.__ambV=t.version;\n" +
         "      t.__ambT=now;return;}\n" +
         "    if(t.__ambK){if(t.version!==t.__ambV){t.__ambK=false;t.__ambT=now;}\n" +
-        "      else t.needsUpdate=true;\n" +
+        "      else{var f=vFrames(v);if(f!==t.__ambF){t.__ambF=f;t.needsUpdate=true;}}\n" +
         "      t.__ambV=t.version;return;}\n" +
         "    if(t.version!==t.__ambV){t.__ambV=t.version;t.__ambT=now;}\n" +
-        "    else if(now-t.__ambT>300){t.__ambK=true;t.needsUpdate=true;\n" +
-        "      t.__ambV=t.version;}});}\n" +
+        "    else if(now-t.__ambT>300){t.__ambK=true;t.__ambF=vFrames(v);\n" +
+        "      t.needsUpdate=true;t.__ambV=t.version;}});}\n" +
+        // Frames actually shown so far (dropped ones bring no new picture);
+        // the clock where the browser does not count them.
+        "function vFrames(v){try{var q=v.getVideoPlaybackQuality();\n" +
+        "  return q.totalVideoFrames-q.droppedVideoFrames}catch(_){}\n" +
+        "  return v.currentTime;}\n" +
         "setInterval(function(){try{vtKeep()}catch(_){}},33);\n" +
+        // If WebGL is lost anyway, the page cannot get it back by itself, but a
+        // reload does - measured: after the loss new contexts came back null, and
+        // one reload later they worked. So a VR page reloads itself, at most
+        // once in 30s (a page that keeps losing it is left alone, with a note),
+        // and after that reload the page's own "Enter VR" splash is stepped
+        // past, so the user lands back in the room instead of on the gate.
+        "var GLR='__ambGlRecover';\n" +
+        "function glrAt(){try{return +sessionStorage.getItem(GLR)||0}catch(_){return 0}}\n" +
+        "document.addEventListener('webglcontextlost',function(){\n" +
+        "  if(!vrOn)return;\n" +
+        "  if(Date.now()-glrAt()<30000){\n" +
+        "    flash('3D VIEW CRASHED AGAIN - RELOAD THE PAGE TO RETRY');return;}\n" +
+        "  try{sessionStorage.setItem(GLR,String(Date.now()))}catch(_){}\n" +
+        "  flash('3D VIEW CRASHED - RELOADING');\n" +
+        "  setTimeout(function(){location.reload()},1500);},true);\n" +
+        "(function(){if(Date.now()-glrAt()>30000)return;var n=0,hit=0;\n" +
+        "  var iv=setInterval(function(){if(++n>40){clearInterval(iv);return;}\n" +
+        "    var bs=document.querySelectorAll('button'),b=null;\n" +
+        "    for(var i=0;i<bs.length;i++)if(/^\\s*enter vr\\s*$/i.test(bs[i].textContent)&&\n" +
+        "      bs[i].getClientRects().length)b=bs[i];\n" +
+        "    if(b){hit++;try{b.click()}catch(_){}}\n" +
+        "    else if(hit)clearInterval(iv);},1000);})();\n" +
         // A 3D app scrolls its panels from wheel events at the pointer.
         "function wheelAt(dir,rep){var h=null;\n" +
         "  try{h=document.elementFromPoint(cx,cy)}catch(_){}\n" +

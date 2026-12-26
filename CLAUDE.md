@@ -649,8 +649,20 @@ the double-► rule); that choice is remembered per site in its own localStorage
   too, but the site's three.js `VideoTexture` was stuck at one `version`. It refreshes only
   from `requestVideoFrameCallback`, and that chain dies on this box (the decoder drops ~70%
   of 2880×1440 frames). `vtKeep()` finds every VideoTexture in the r3f scenes and sets
-  `needsUpdate` each frame while one is stalled and its video playing, and stops as soon as
-  the callbacks advance it themselves.
+  `needsUpdate` while one is stalled and its video playing — **only when a new frame has been
+  shown** (`getVideoPlaybackQuality`, shown = total − dropped) — and stops as soon as the
+  callbacks advance it themselves.
+- **White screen, sound still playing = the WebGL context was lost.** The first `vtKeep`
+  copied every 33ms whether or not a frame had arrived. After minutes of a 1440p60 room
+  (the video erroring and recovering every 5–10s) the decoder's buffers ran out
+  (`image_reader_gl_owner: no buffers currently available`, then `Failed to get the hardware
+  buffer`), the copy failed as `GL_OUT_OF_MEMORY: glCopySubTextureCHROMIUM: source texture
+  dimensions too big`, and Chromium dropped the context. Read the app's logcat
+  (`--pid`) for those lines. After a loss, new contexts on the page come back `null`, but one
+  reload restores WebGL (measured), so a VR page reloads itself on `webglcontextlost` — at
+  most once in 30s (`sessionStorage.__ambGlRecover`) — and for 30s afterwards clicks the
+  page's visible "Enter VR" splash button, so the user lands back in the room. Tested by
+  forcing a loss with `WEBGL_lose_context` over CDP.
 - **Feeds this box cannot decode.** Each room publishes its own feeds (the site's broadcast
   API: `vrSettings.presets`, `settings.presets`). Some offer ONE VR feed, 2160p at 60fps from
   a 5760×2880 camera; the box cannot decode it and the site shows "couldn't load stream" and
@@ -682,7 +694,7 @@ the double-► rule); that choice is remembered per site in its own localStorage
   owned the box's motion, which silently paused the first version. Player mode is skipped on
   a VR page — there the playing `<video>` is the raw flattened frame.
 - **Testing without the box:** `vr_sim.js`-style — run `LOOK_HOOK` + `SPATIAL_NAV` in jsdom
-  against a fake OrbitControls, a fake `AmbientHost` IMU and synthetic keys (44 checks). On
+  against a fake OrbitControls, a fake `AmbientHost` IMU and synthetic keys (45 checks). On
   the device over CDP, wrap `window.AmbientHost` in a Proxy whose `motion()` adds fake values,
   and read the camera. POINT's dot is **tilt**, read from gravity, so fake `ax` (not a gyro
   rate, which the gravity filter pulls back) and wait ~3s for it to settle before clicking:
