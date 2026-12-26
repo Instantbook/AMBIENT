@@ -1422,6 +1422,66 @@ public class MainActivity extends Activity {
      *
      * Deliberately small and defensive - it runs on somebody else's page.
      */
+    /**
+     * LOOK, part one: runs as early as the page allows (onPageStarted, and
+     * again ahead of SPATIAL_NAV in case that landed too soon). It watches
+     * for a page subscribing to the orientation sensor - which is what a
+     * 360/VR viewer does - and filters what the WebView itself delivers
+     * there: this box publishes only uncalibrated sensors, so Chromium
+     * sends one event of all-nulls, which tells a viewer "no gyro" and
+     * makes many of them switch the feature off before LOOK can feed it.
+     * While LOOK runs, every trusted event is dropped so only LOOK's
+     * synthetic ones arrive. Listeners added before this ran are not
+     * wrapped, but still receive LOOK's events - dispatchEvent reaches
+     * every listener regardless.
+     */
+    private static final String LOOK_HOOK =
+        "(function(){\n" +
+        "if(window.__ambLookHook)return;window.__ambLookHook=1;\n" +
+        "var seen=0,T={deviceorientation:1,devicemotion:1,\n" +
+        "  deviceorientationabsolute:1};\n" +
+        "var P=EventTarget.prototype,add=P.addEventListener,\n" +
+        "  rem=P.removeEventListener,W=new WeakMap();\n" +
+        "function junk(e){if(!e||!e.isTrusted)return false;\n" +
+        "  if(window.__ambLookOn)return true;\n" +
+        "  if(e.type==='devicemotion')return !e.rotationRate&&\n" +
+        "    !e.accelerationIncludingGravity;\n" +
+        "  return e.alpha==null&&e.beta==null&&e.gamma==null;}\n" +
+        "P.addEventListener=function(t,f,o){\n" +
+        "  if(this===window&&T[t]&&f){seen=1;\n" +
+        "    var w=W.get(f);\n" +
+        "    if(!w){w=function(e){if(junk(e))return;\n" +
+        "      return typeof f==='function'?f.call(this,e):\n" +
+        "        f.handleEvent(e);};W.set(f,w);}\n" +
+        "    return add.call(this,t,w,o);}\n" +
+        "  return add.call(this,t,f,o);};\n" +
+        "P.removeEventListener=function(t,f,o){\n" +
+        "  if(this===window&&T[t]&&f&&W.get(f))\n" +
+        "    return rem.call(this,t,W.get(f),o);\n" +
+        "  return rem.call(this,t,f,o);};\n" +
+        "window.__ambLookSeen=function(){return seen||\n" +
+        "  !!window.ondeviceorientation||!!window.ondevicemotion};\n" +
+        // Some VR sites never read the sensor at all: they are headset
+        // apps (react-three-fiber) that fall back to drag-to-orbit. The
+        // only handle on that camera is through React, so register as
+        // React DevTools does - React reports each committed root to this
+        // hook, and LOOK finds the OrbitControls in it. React calls the
+        // hook inside try/catch, and an existing hook is wrapped, not
+        // replaced.
+        "var R=window.__ambRoots=new Set();\n" +
+        "var h=window.__REACT_DEVTOOLS_GLOBAL_HOOK__;\n" +
+        "if(!h){var rid=0;window.__REACT_DEVTOOLS_GLOBAL_HOOK__={\n" +
+        "  renderers:new Map(),supportsFiber:true,\n" +
+        "  inject:function(r){this.renderers.set(++rid,r);return rid},\n" +
+        "  onCommitFiberRoot:function(i,root){R.add(root)},\n" +
+        "  onCommitFiberUnmount:function(){},onPostCommitFiberRoot:function(){},\n" +
+        "  onScheduleFiberRoot:function(){},setStrictMode:function(){},\n" +
+        "  checkDCE:function(){}};}\n" +
+        "else if(typeof h.onCommitFiberRoot==='function'){\n" +
+        "  var oc=h.onCommitFiberRoot;h.onCommitFiberRoot=function(i,root){\n" +
+        "    R.add(root);return oc.apply(this,arguments)};}\n" +
+        "})();";
+
     private static final String SPATIAL_NAV =
         "(function(){\n" +
         "if(window.__ambientNav)return;window.__ambientNav=1;\n" +
@@ -1771,16 +1831,170 @@ public class MainActivity extends Activity {
         // launched site - __ambientRelaunch only exists on AMBIENT's own
         // page - so one hardware button means the playback lock at home
         // and the cursor toggle out here, with no collision.
-        "window.__ambientCursor=function(){\n" +
+        "function curToggle(){\n" +
         "  curMode=!curMode;\n" +
         "  try{localStorage.setItem('__ambCur',curMode?'1':'0')}\n" +
         "  catch(_){}\n" +
         "  if(curMode){if(cur)cur.classList.remove('__ambsel');cur=null;\n" +
-        "    cx=innerWidth/2;cy=innerHeight/2;hover();mStart();}\n" +
+        "    lStop();cx=innerWidth/2;cy=innerHeight/2;hover();mStart();}\n" +
         "  else {mStop();if(hov){fire(hov,'mouseout',cx,cy);hov=null;}\n" +
-        "    if(scrub){scrub=null;bar().style.display='none';}}\n" +
-        "  draw();flash(curMode?'CURSOR':'HIGHLIGHT');\n" +
-        "  return true;};\n" +
+        "    if(scrub){scrub=null;bar().style.display='none';}\n" +
+        "    if(lookOn)lStart();}\n" +
+        "  draw();\n" +
+        "  flash(curMode?(lookOn?'CURSOR - shortcut again to look around'\n" +
+        "    :'CURSOR'):(lookOn?'LOOK AROUND - centred':'HIGHLIGHT'));}\n" +
+        // ---- LOOK: the box steers a 360 / VR page ----
+        // A 360 viewer on a phone reads the orientation sensor; this box's
+        // IMU is invisible to the page (see the air mouse), so LOOK turns
+        // the box's attitude into the events a phone would send, as if it
+        // were a phone held upright: point the box left/right to turn,
+        // tilt its nose up/down to look up/down. Roll is ignored so the
+        // horizon stays level.
+        //
+        // Turning is the gyro's rate about the WORLD vertical (rate . up),
+        // so it works at any holding angle; it is integrated, so it drifts
+        // slowly (about a degree per 10s, measured for the air mouse) -
+        // harmless here, since you steer by eye anyway. Up/down is
+        // corrected towards gravity and cannot drift.
+        //
+        // No setting per page: LOOK switches itself on when a page both
+        // subscribes to the orientation sensor and draws a large canvas,
+        // or carries a known viewer's markings - an ad script that merely
+        // listens does not qualify. Two quick presses of the shortcut
+        // button switch it on or off by hand, and a hand-on is remembered
+        // for that site.
+        "var lookOn=false,lookAuto=false,lookOff=false,lookHref=location.href;\n" +
+        "var lLoop=0,lYaw=0,lPit=0,lRef=null,lT0=0,lG=null,lastRocket=0;\n" +
+        // The orbit fallback. A camera orbiting a target a metre away (or
+        // with inverted drag) is a viewer standing INSIDE a scene looking
+        // out - a product turntable orbits from much further back.
+        "var lCtl=null,lCtlAt=0,lAz0=0,lYaw0=0;\n" +
+        "function orbitFind(){\n" +
+        "  if(lCtl||Date.now()-lCtlAt<2000)return lCtl;\n" +
+        "  lCtlAt=Date.now();\n" +
+        "  try{if(window.__ambRoots)__ambRoots.forEach(function(r){\n" +
+        "    var c=r.containerInfo;if(lCtl||!c||!c.getState)return;\n" +
+        "    var s=c.getState();\n" +
+        "    if(s.controls&&s.controls.setAzimuthalAngle){lCtl=s.controls;return}\n" +
+        "    var st=[r.current],n=0;\n" +
+        "    while(st.length&&n++<20000){var f=st.pop(),p=f.memoizedProps;\n" +
+        "      if(p&&p.object&&p.object.setAzimuthalAngle&&\n" +
+        "        p.object.setPolarAngle){lCtl=p.object;return}\n" +
+        "      if(f.child)st.push(f.child);if(f.sibling)st.push(f.sibling);}\n" +
+        "  });}catch(_){}\n" +
+        "  return lCtl;}\n" +
+        "function orbitLook(c){try{return !!(c&&c.enabled!==false&&\n" +
+        "  c.object&&c.target&&(c.rotateSpeed<0||\n" +
+        "  c.object.position.distanceTo(c.target)<=1.5))}catch(_){return false}}\n" +
+        "function lApply(r,pr){var c=orbitFind();\n" +
+        "  if(orbitLook(c)){try{c.setAzimuthalAngle(lAz0+lYaw-lYaw0);\n" +
+        "    c.setPolarAngle(Math.PI/2+lPit);}catch(_){}}\n" +
+        "  else lEmit(r,pr);}\n" +
+        "function lookDetect(){\n" +
+        "  try{\n" +
+        "    if(orbitLook(orbitFind()))return true;\n" +
+        "    if(window.AFRAME||window.pannellum||window.krpano||\n" +
+        "      window.Marzipano||window.PhotoSphereViewer||\n" +
+        "      document.querySelector('a-scene,.ytp-webgl-spherical,'+\n" +
+        "        '.ytp-spherical-control,.pnlm-container,.psv-container'))\n" +
+        "      return true;\n" +
+        "    if(!(window.__ambLookSeen&&window.__ambLookSeen()))return false;\n" +
+        "    var cs=document.getElementsByTagName('canvas'),\n" +
+        "      A=innerWidth*innerHeight*0.4;\n" +
+        "    for(var i=0;i<cs.length;i++){var r=cs[i].getBoundingClientRect();\n" +
+        "      if(r.width*r.height>=A&&r.bottom>0&&r.top<innerHeight)\n" +
+        "        return true;}\n" +
+        "  }catch(_){}\n" +
+        "  return false;}\n" +
+        "function lEmit(rate,prate){\n" +
+        "  var D=180/Math.PI,p=lPit,a=((lYaw*D)%360+360)%360;\n" +
+        "  try{window.dispatchEvent(new DeviceOrientationEvent(\n" +
+        "    'deviceorientation',{alpha:a,beta:90+p*D,gamma:0,\n" +
+        "    absolute:false}))}catch(_){}\n" +
+        // An upright phone: gravity along +y, tipping back along -z.
+        // Viewers that fuse devicemotion themselves need this to agree.
+        "  try{var c=Math.cos(p),s=Math.sin(p);\n" +
+        "    window.dispatchEvent(new DeviceMotionEvent('devicemotion',{\n" +
+        "    acceleration:{x:0,y:0,z:0},\n" +
+        "    accelerationIncludingGravity:{x:0,y:9.81*c,z:-9.81*s},\n" +
+        "    rotationRate:{alpha:-rate*s*D,beta:prate*D,gamma:rate*c*D},\n" +
+        "    interval:16}))}catch(_){}}\n" +
+        "function lStop(){if(lLoop)cancelAnimationFrame(lLoop);lLoop=0;\n" +
+        "  if(!curMode){try{if(window.AmbientHost&&AmbientHost.motionOn)\n" +
+        "    AmbientHost.motionOn(false)}catch(_){}}}\n" +
+        "function lStart(){\n" +
+        "  if(lLoop)return;\n" +
+        "  try{if(!window.AmbientHost||!AmbientHost.motionOn||\n" +
+        "    !AmbientHost.motionOn(true))return;}catch(_){return}\n" +
+        "  lRef=null;lT0=0;lG=null;lYaw0=lYaw;lCtl=null;lCtlAt=0;\n" +
+        "  try{var oc0=orbitFind();if(oc0)lAz0=oc0.getAzimuthalAngle()}catch(_){}\n" +
+        "  var DZ=0.03,CK=0.03,LIM=1.45;\n" +
+        "  var wr=function(a){while(a>Math.PI)a-=2*Math.PI;\n" +
+        "    while(a<-Math.PI)a+=2*Math.PI;return a};\n" +
+        "  var step=function(){\n" +
+        "    lLoop=0;\n" +
+        "    if(!lookOn||curMode)return;\n" +
+        "    var m=mRead();\n" +
+        "    if(m&&m.on&&m.gx!=null&&(m.ax||m.ay||m.az)){\n" +
+        "      var now=performance.now();\n" +
+        "      var dt=lT0?Math.min(0.05,(now-lT0)/1000):0.016;lT0=now;\n" +
+        "      if(!lG)lG=[m.ax,m.ay,m.az];\n" +
+        "      else for(var i=0;i<3;i++)lG[i]+=([m.ax,m.ay,m.az][i]-lG[i])*0.12;\n" +
+        "      var gl=Math.sqrt(lG[0]*lG[0]+lG[1]*lG[1]+lG[2]*lG[2])||1;\n" +
+        "      var uX=lG[0]/gl,uY=lG[1]/gl,uZ=lG[2]/gl;\n" +
+        "      var ang=Math.atan2(uY,uZ);\n" +
+        "      if(lRef===null){lRef=ang;lPit=0;lApply(0,0);}\n" +
+        "      else{\n" +
+        "        var wx=m.gx-bx,wy=m.gy-by,wz=m.gz-bz;\n" +
+        "        var mag=Math.abs(wx)+Math.abs(wy)+Math.abs(wz);\n" +
+        "        if(mag<0.14)still++;else still=0;\n" +
+        "        if(still>20){bx+=(m.gx-bx)*0.004;\n" +
+        "          by+=(m.gy-by)*0.004;bz+=(m.gz-bz)*0.004;}\n" +
+        "        var r=wx*uX+wy*uY+wz*uZ,pr=wx;\n" +
+        "        if(r>DZ||r<-DZ)lYaw=wr(lYaw+r*dt);else r=0;\n" +
+        "        if(pr>DZ||pr<-DZ)lPit+=pr*dt;else pr=0;\n" +
+        "        var q=uY*uY+uZ*uZ;\n" +
+        "        if(q>0.25)lPit+=(wr(ang-lRef)-lPit)*CK*q;\n" +
+        "        lPit=Math.max(-LIM,Math.min(LIM,lPit));\n" +
+        "        lApply(r,pr);\n" +
+        "      }\n" +
+        "    }\n" +
+        "    lLoop=requestAnimationFrame(step);\n" +
+        "  };\n" +
+        "  lLoop=requestAnimationFrame(step);\n" +
+        "}\n" +
+        "function lookSet(on,auto,quiet){\n" +
+        "  lookOn=on;lookAuto=on&&!!auto;window.__ambLookOn=on;\n" +
+        "  if(on){\n" +
+        // Player mode pins the <video> fullscreen - on a 360 page that
+        // is the raw flattened frame, not the view. Put the page back.
+        "    if(focusV)exitFocus();\n" +
+        // Cursor mode is remembered per site, so on a site used before it
+        // comes back on by itself - and it owns the box's motion, which
+        // would leave LOOK silently paused. A VR page wants LOOK; one
+        // press of the shortcut still brings the cursor.
+        "    if(curMode)curToggle();\n" +
+        "    lStart();\n" +
+        "    if(!quiet)flash('LOOK AROUND - turn and tilt the box');}\n" +
+        "  else{lStop();if(!quiet)flash('LOOK OFF');}}\n" +
+        "function lookPoll(){\n" +
+        "  if(location.href!==lookHref){lookHref=location.href;lookOff=false;}\n" +
+        "  if(lookOn&&!lookAuto)return;\n" +
+        "  var d=lookDetect();\n" +
+        "  if(d&&!lookOn&&!lookOff)lookSet(true,true);\n" +
+        "  else if(!d&&lookOn&&lookAuto)lookSet(false,false,true);}\n" +
+        // The shortcut button. One press is the cursor, exactly as before;
+        // a second within 0.7s undoes that and switches LOOK instead - the
+        // same no-timer rule as the double-► skip, so a single press
+        // keeps its immediate response.
+        "window.__ambientCursor=function(){\n" +
+        "  var now=Date.now();\n" +
+        "  if(now-lastRocket<700){lastRocket=0;curToggle();\n" +
+        "    var on=!lookOn;lookOff=!on;\n" +
+        "    try{if(on)localStorage.setItem('__ambLook','1');\n" +
+        "      else localStorage.removeItem('__ambLook')}catch(_){}\n" +
+        "    lookSet(on,false);return true;}\n" +
+        "  lastRocket=now;curToggle();return true;};\n" +
         "var focusV=null,fSaved=[],fScroll=0,lastOk=0,loadAt=Date.now(),fbT=0;\n" +
         "function fSet(el,css){fSaved.push([el,el.getAttribute('style')]);\n" +
         "  el.style.cssText+=';'+css;}\n" +
@@ -1823,6 +2037,7 @@ public class MainActivity extends Activity {
         "window.__ambientBack=function(){return exitFocus();};\n" +
         "document.addEventListener('playing',function(e){var v=e.target;\n" +
         "  if(focusV||!v||(v.tagName||'').toUpperCase()!=='VIDEO')return;\n" +
+        "  if(lookOn||lookDetect())return;\n" +
         "  var now=Date.now();\n" +
         "  if(now-lastOk>3000&&now-loadAt>10000)return;\n" +
         "  if(v.muted)return;\n" +
@@ -1941,7 +2156,8 @@ public class MainActivity extends Activity {
         "      if(roots[i]&&roots[i].contains(e))return;\n" +
         "    e.classList.add(H);});\n" +
         "  wasOn=true;}\n" +
-        "setInterval(function(){sweep();if(scrub)showScrub();},1000);\n" +
+        "setInterval(function(){sweep();if(scrub)showScrub();\n" +
+        "  try{lookPoll()}catch(_){}},1000);\n" +
         // No auto-selection on load: picking a target unasked moved focus
         // on pages that were working fine.
         //
@@ -1952,8 +2168,11 @@ public class MainActivity extends Activity {
         // __ambientCursor() hit-tests the document through hover(), and
         // before layout that finds nothing.
         "if(__ambWant&&!curMode)setTimeout(function(){\n" +
-        "  try{window.__ambientCursor()}catch(_){}\n" +
+        "  try{curToggle()}catch(_){}\n" +
         "},400);\n" +
+        // LOOK switched on by hand is remembered for the site.
+        "try{if(localStorage.getItem('__ambLook')==='1')\n" +
+        "  setTimeout(function(){lookSet(true,false)},600);}catch(_){}\n" +
         "})();";
 
 
@@ -2253,6 +2472,13 @@ public class MainActivity extends Activity {
                 // the layer. It would sit over the cockpit for good.
                 if (nv != null) nv.stopNow();
                 super.onPageStarted(v, url, f);
+                // As early as a page can be reached without androidx -
+                // usually ahead of its own scripts, which is what lets
+                // LOOK see a 360 viewer subscribe to the sensor.
+                if (!atAmbient) {
+                    try { v.evaluateJavascript(LOOK_HOOK, null); }
+                    catch (Throwable ignored) {}
+                }
             }
 
             @Override
@@ -2271,7 +2497,7 @@ public class MainActivity extends Activity {
                 // missing half - arrows move a highlight between clickable
                 // things, OK activates one.
                 if (!atAmbient) {
-                    try { v.evaluateJavascript(SPATIAL_NAV, null); }
+                    try { v.evaluateJavascript(LOOK_HOOK + SPATIAL_NAV, null); }
                     catch (Throwable ignored) {}
                 }
             }

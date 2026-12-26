@@ -585,6 +585,52 @@ the sign-in app — pick it with "always".
 - The process binds to the Wi-Fi network only when it is not already the default (as
   CaptivePortalLogin does), and unbinds on validation, loss, or returning home.
 
+### LOOK — the box steers 360 / VR pages
+
+**The glasses have no sensors** (confirmed by the user); the LSM6DSR is in the handheld box. So
+this is magic-window steering, not head tracking: point the box left/right to turn, tilt its
+nose up/down to look up/down. Roll is ignored so the horizon stays level.
+
+A page cannot read this IMU (uncalibrated-only, see the air mouse), so `LOOK_HOOK` +
+`SPATIAL_NAV` in `MainActivity` synthesise what a phone held upright would send —
+`deviceorientation` (alpha = turn, beta = 90 + pitch, gamma 0) and a consistent `devicemotion`
+— from the same `AmbientHost.motion()` poll. Turning is the gyro rate about the *world*
+vertical (rate · gravity), so any holding angle works; pitch is pulled toward gravity and
+cannot drift. Math checked by running the real functions against a simulated box.
+
+- **Headset-first sites never read the sensor.** The site this was built for is a
+  react-three-fiber WebXR app; without a headset it falls back to drei `OrbitControls`
+  (inverted `rotateSpeed`, target 1m ahead of the camera), and none of its chunks contain
+  orientation code. Synthetic pointer drags cannot drive OrbitControls (`setPointerCapture`
+  throws on a fake pointerId), so `LOOK_HOOK` registers a minimal **React DevTools hook** to
+  catch committed roots; LOOK finds the r3f store (`root.containerInfo.getState`) and the
+  OrbitControls in its fiber tree, and calls `setAzimuthalAngle` / `setPolarAngle`
+  directly (azimuth + = turn left, polar = π/2 + pitch). Verified on the device: a
+  simulated 28° turn moved the camera 29.1°, a 20° tilt 18.7°.
+- **No per-URL setting.** It switches itself on when a page subscribes to the orientation
+  sensor *and* draws a canvas over 40% of the screen, carries a known viewer's markers
+  (A-Frame, Pannellum, krpano, Marzipano, Photo Sphere Viewer, YouTube's spherical player),
+  or has an OrbitControls whose camera sits inside the scene (target ≤ 1.5 away, or
+  inverted drag). A listener alone is not enough — ad scripts listen too.
+- **LOOK switching on turns a remembered cursor off.** Cursor mode is restored per site and
+  owns the box's motion, so it silently paused LOOK on the first real test.
+- Testing without moving the box: over CDP, replace `window.AmbientHost` with a wrapper
+  whose `motion()` adds a fake `gz`/`gx`, and read the camera. The A-Frame panorama example
+  (`aframe.io/aframe/examples/boilerplate/panorama/`) is a neutral orientation-path page.
+- **Shortcut button: one press = cursor (unchanged), two quick presses = LOOK on/off.** The
+  second press undoes the first, the same no-timer rule as the double-► skip. Hand-on is
+  remembered per site (`__ambLook` in that site's localStorage). Cursor pauses LOOK; leaving
+  the cursor resumes it recentred (view level, box's current angle is the new neutral).
+- **`LOOK_HOOK` runs from `onPageStarted`** (and again ahead of SPATIAL_NAV) so it usually
+  wraps the viewer's `addEventListener`. It drops Chromium's own all-null orientation event,
+  which otherwise tells a viewer "no gyro" and switches the feature off, and drops every
+  trusted one while LOOK runs. Listeners registered before it still get LOOK's events.
+- Player mode (pinning a playing `<video>` fullscreen) is skipped on a LOOK page: on a 360
+  page that video is the raw flattened frame.
+- **Limits:** WebXR "Enter VR" is not in WebView at all; events reach the top frame only, so
+  an embedded cross-origin 360 player may not respond; a viewer that only enables gyro for a
+  mobile user agent will not use it.
+
 ### The reader, and reading the source file before blaming the renderer
 
 LIBRARY reads `AMBIENT/books` on **internal** storage (the removable-volume wall
