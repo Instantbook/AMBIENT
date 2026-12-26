@@ -658,11 +658,16 @@ the double-► rule); that choice is remembered per site in its own localStorage
   (`image_reader_gl_owner: no buffers currently available`, then `Failed to get the hardware
   buffer`), the copy failed as `GL_OUT_OF_MEMORY: glCopySubTextureCHROMIUM: source texture
   dimensions too big`, and Chromium dropped the context. Read the app's logcat
-  (`--pid`) for those lines. After a loss, new contexts on the page come back `null`, but one
-  reload restores WebGL (measured), so a VR page reloads itself on `webglcontextlost` — at
-  most once in 30s (`sessionStorage.__ambGlRecover`) — and for 30s afterwards clicks the
-  page's visible "Enter VR" splash button, so the user lands back in the room. Tested by
-  forcing a loss with `WEBGL_lose_context` over CDP.
+  (`--pid`) for those lines. Copying only new frames did **not** stop it: it recurred in
+  another 60fps room with the gentler copy, so this is the box's limit on 60fps VR feeds,
+  and the answer is recovery. After a loss, new contexts come back `null`; a reload restores
+  WebGL, but **not straight away** — the first recovery reloaded after 1.5s and the site
+  came back with no 3D scene at all (canvas stuck at 300×150), because Chromium refuses
+  WebGL for a while after a real loss. A forced `WEBGL_lose_context` does not trigger that
+  block, which is how the 1.5s version passed its test. Now: wait ≥10s, then until a test
+  context can be made (give up waiting at 60s), skip it if `webglcontextrestored` fires,
+  at most once a minute (`sessionStorage.__ambGlRecover`); for 30s after the reload the
+  page's visible "Enter VR" button is clicked so the user lands back in the room.
 - **Feeds this box cannot decode.** Each room publishes its own feeds (the site's broadcast
   API: `vrSettings.presets`, `settings.presets`). Some offer ONE VR feed, 2160p at 60fps from
   a 5760×2880 camera; the box cannot decode it and the site shows "couldn't load stream" and
@@ -687,8 +692,12 @@ the double-► rule); that choice is remembered per site in its own localStorage
 - **LOOK's feel:** turning is the gyro rate about the world vertical (any holding angle
   works), the dead zone (0.05 rad/s) gates rather than subtracts, output is eased with a 0.1s
   time constant, and up/down stops at 45°. Pitch is pulled toward gravity and cannot drift.
-- **`LOOK_HOOK` runs from `onPageStarted`** (and again ahead of SPATIAL_NAV) so it usually
-  wraps the viewer's `addEventListener`. It drops Chromium's own all-null orientation event,
+- **`LOOK_HOOK` runs from `onPageStarted`**, again at 40/120/300/700ms, and ahead of
+  SPATIAL_NAV. The repeats are load-bearing: on a reload the first call can land in the
+  *outgoing* document, and the site came back with `__ambRoots` empty — the React hook must
+  exist before React loads, so nothing could be found afterwards and VR controls never
+  started (banners back, remote in highlight mode). The hook is idempotent
+  (`__ambLookHook`). It usually wraps the viewer's `addEventListener`. It drops Chromium's own all-null orientation event,
   which tells a viewer "no gyro", and every trusted one while VR controls run.
 - VR controls turn a remembered cursor off on entry: cursor mode is restored per site and
   owned the box's motion, which silently paused the first version. Player mode is skipped on

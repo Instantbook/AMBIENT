@@ -180,6 +180,7 @@ public class MainActivity extends Activity {
     private volatile long okKeyAt = 0;
     /** OK is physically down right now. Gates dragStart/dragMove. */
     private volatile boolean okDownNow = false;
+    private int pageGen = 0;     // which page load a delayed hook belongs to
     /** The VR drag's finger, touched only on the UI thread. */
     private boolean dragging = false;
     private long dragDownAt = 0;
@@ -2303,15 +2304,30 @@ public class MainActivity extends Activity {
         // once in 30s (a page that keeps losing it is left alone, with a note),
         // and after that reload the page's own "Enter VR" splash is stepped
         // past, so the user lands back in the room instead of on the gate.
-        "var GLR='__ambGlRecover';\n" +
+        // NOT straight away: after a real loss Chromium refuses new WebGL for a
+        // while, and a reload 1.5s later brought the site back with no 3D scene
+        // at all (a forced loseContext() in testing does not trigger that block,
+        // which is how it got through). So it waits at least 10s, then until a
+        // test context can actually be made, and gives up waiting at 60s. If the
+        // page restores the context itself meanwhile, nothing is reloaded.
+        "var GLR='__ambGlRecover',glrIv=0;\n" +
         "function glrAt(){try{return +sessionStorage.getItem(GLR)||0}catch(_){return 0}}\n" +
+        "function glOk(){try{var c=document.createElement('canvas');\n" +
+        "  var g=c.getContext('webgl2')||c.getContext('webgl');if(!g)return false;\n" +
+        "  var x=g.getExtension('WEBGL_lose_context');if(x)x.loseContext();\n" +
+        "  return true;}catch(_){return false}}\n" +
         "document.addEventListener('webglcontextlost',function(){\n" +
-        "  if(!vrOn)return;\n" +
-        "  if(Date.now()-glrAt()<30000){\n" +
+        "  if(!vrOn||glrIv)return;\n" +
+        "  if(Date.now()-glrAt()<60000){\n" +
         "    flash('3D VIEW CRASHED AGAIN - RELOAD THE PAGE TO RETRY');return;}\n" +
-        "  try{sessionStorage.setItem(GLR,String(Date.now()))}catch(_){}\n" +
-        "  flash('3D VIEW CRASHED - RELOADING');\n" +
-        "  setTimeout(function(){location.reload()},1500);},true);\n" +
+        "  flash('3D VIEW CRASHED - RECOVERING, ABOUT 10 SECONDS');var t0=Date.now();\n" +
+        "  glrIv=setInterval(function(){var dt=Date.now()-t0;\n" +
+        "    if(dt<10000||(dt<60000&&!glOk()))return;\n" +
+        "    clearInterval(glrIv);glrIv=0;\n" +
+        "    try{sessionStorage.setItem(GLR,String(Date.now()))}catch(_){}\n" +
+        "    location.reload();},1000);},true);\n" +
+        "document.addEventListener('webglcontextrestored',function(){\n" +
+        "  if(glrIv){clearInterval(glrIv);glrIv=0;flash('3D VIEW BACK');}},true);\n" +
         "(function(){if(Date.now()-glrAt()>30000)return;var n=0,hit=0;\n" +
         "  var iv=setInterval(function(){if(++n>40){clearInterval(iv);return;}\n" +
         "    var bs=document.querySelectorAll('button'),b=null;\n" +
@@ -2846,6 +2862,22 @@ public class MainActivity extends Activity {
                 if (!atAmbient) {
                     try { v.evaluateJavascript(LOOK_HOOK, null); }
                     catch (Throwable ignored) {}
+                    // ...but on a reload the call can land in the OUTGOING
+                    // document, and the new one starts without the hook: a
+                    // VR site came back with no React roots, so no VR
+                    // controls. Repeat it while the page is still young -
+                    // the hook is a no-op once installed, and a site's own
+                    // scripts take far longer than this to download.
+                    final int gen = ++pageGen;
+                    for (int ms : new int[] { 40, 120, 300, 700 }) {
+                        v.postDelayed(new Runnable() {
+                            public void run() {
+                                if (gen != pageGen || atAmbient) return;
+                                try { web.evaluateJavascript(LOOK_HOOK, null); }
+                                catch (Throwable ignored) {}
+                            }
+                        }, ms);
+                    }
                 }
             }
 
