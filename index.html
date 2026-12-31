@@ -272,7 +272,7 @@ input[type=text]:focus{border-color:var(--accent)}
    Cards unchanged from the §3 contract; renderCompact() is the
    one optional addition (rail/overview tile view).
    ============================================================ */
-const APP_VERSION="v121";
+const APP_VERSION="v122";
 
 /* This block must come FIRST. Module-level initialisers read localStorage
    the moment this script parses - themeName defaults, and the companion
@@ -4437,8 +4437,16 @@ const cardTV={
       d.webkitRequestFullScreen;
     if(!f)return;
     this._fsMine=true;
+    /* A TV can take a while to switch. If the channel failed (or BACK was
+       pressed) before the switch landed, _fsOff found nothing to leave and
+       the browser then went full screen anyway, stranding the list there.
+       So once it lands, leave again if we no longer want it. */
     try{const p=f.call(d);
-      if(p&&p.catch)p.catch(()=>{this._fsMine=false})}
+      if(p&&p.then)p.then(()=>{if(!this._fsMine){
+          const x=document.exitFullscreen||document.webkitExitFullscreen;
+          try{const q=x&&x.call(document);if(q&&q.catch)q.catch(()=>{})}
+          catch(_){}
+        }},()=>{this._fsMine=false})}
     catch(_){this._fsMine=false}
   },
   _fsOff(){
@@ -4796,7 +4804,11 @@ const cardTV={
       :"<div style='margin-bottom:12px'><div style='color:var(--accent);"+
        "font-size:15px'>LIVE TV</div><div class='lbl'>"+
        this._favs().length+" starred · pick a country</div></div>";
-    return head+
+    /* A centred column, not the full width. On a TV browser the stage is
+       ~1850px wide, which put every name at the far left and its category
+       at the far right - unreadable across the room. 56em is wider than the
+       glasses' stage (~870px), so nothing changes there. */
+    return "<div style='max-width:56em;margin:0 auto'>"+head+
       (this._busy?"<div class='state'>fetching the list…</div>":list)+
       (this._level==="channels"
         ?"<input type='text' id='tv-in' placeholder='filter by name or "+
@@ -4808,7 +4820,8 @@ const cardTV={
       (this._level==="channels"?" · ▼ past the last row reaches the filter"
         :"")+
       " · BACK "+(this._level==="home"?"to tiles":"up")+
-      "<br>plays in the device's own player; BACK there returns here</div>";
+      "<br>plays in the device's own player; BACK there returns here</div>"+
+      "</div>";
   },
 
   renderCompact(ctx){
