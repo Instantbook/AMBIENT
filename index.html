@@ -272,7 +272,7 @@ input[type=text]:focus{border-color:var(--accent)}
    Cards unchanged from the §3 contract; renderCompact() is the
    one optional addition (rail/overview tile view).
    ============================================================ */
-const APP_VERSION="v120";
+const APP_VERSION="v121";
 
 /* This block must come FIRST. Module-level initialisers read localStorage
    the moment this script parses - themeName defaults, and the companion
@@ -4407,16 +4407,48 @@ const cardTV={
         "this one needs the app";
       ctx.rerender();return;
     }
+    /* Asked for HERE, before any await: a browser grants full screen only
+       inside the key press that started it, and loading hls.js can outlast
+       that window. */
+    this._fsOn();
     this._note="connecting...";ctx.rerender();
     this._ensureHls().then(got=>{
       const isHls=/\.m3u8(\?|$)/i.test(ch.url);
       if(isHls&&!(got&&window.Hls&&window.Hls.isSupported())){
+        this._fsOff();
         this._note="this browser cannot play HLS";ctx.rerender();return;
       }
       this._live=ch;this._note="";
       if(mode!=="full"){mode="full";render()} else ctx.rerender();
       this._wireLive();
     });
+  },
+  /* The browser's own full screen, so the address bar and menus go too -
+     "full" mode alone only fills the page. Asked of the whole document, not
+     the <video>, so the channel OSD still shows. Left only if WE entered
+     it (_fsMine), so a user who had the browser full screen already keeps
+     it. Some TV browsers refuse; the request then simply fails quietly. */
+  _fsEl(){return document.fullscreenElement||
+    document.webkitFullscreenElement||null},
+  _fsOn(){
+    if(this._fsEl())return;
+    const d=document.documentElement;
+    const f=d.requestFullscreen||d.webkitRequestFullscreen||
+      d.webkitRequestFullScreen;
+    if(!f)return;
+    this._fsMine=true;
+    try{const p=f.call(d);
+      if(p&&p.catch)p.catch(()=>{this._fsMine=false})}
+    catch(_){this._fsMine=false}
+  },
+  _fsOff(){
+    if(!this._fsMine)return;
+    this._fsMine=false;
+    if(!this._fsEl())return;
+    const f=document.exitFullscreen||document.webkitExitFullscreen||
+      document.webkitCancelFullScreen;
+    try{const p=f&&f.call(document);if(p&&p.catch)p.catch(()=>{})}
+    catch(_){}
   },
   /* Built once per channel and handed back on every render: returning
      markup would let the shell replace the <video> mid-stream - a fresh
@@ -4438,9 +4470,17 @@ const cardTV={
       "text-align:center;font-family:var(--mono);font-size:14px;"+
       "letter-spacing:.1em;color:#fff;text-shadow:0 0 6px #000;"+
       "opacity:1;transition:opacity .4s";
-    osd.textContent=ch.name+"   .   BACK stops";
+    osd.textContent=ch.name+"   .   BACK stops"+
+      (this._browser()?"   .   ▲ full screen":"");
     setTimeout(()=>{try{osd.style.opacity="0"}catch(_){}},3200);
     wrap.appendChild(el);wrap.appendChild(osd);
+    /* A cursor-driven TV browser may never send ▲, so a click on the
+       picture is the same toggle. detail===0 is a key-made click - the
+       key itself was already handled. */
+    if(this._browser())wrap.addEventListener("click",e=>{
+      if(e.detail===0)return;
+      if(this._fsEl()){this._fsMine=true;this._fsOff()}else this._fsOn();
+    });
     this._node=wrap;this._nodeUrl=ch.url;
     return wrap;
   },
@@ -4472,7 +4512,7 @@ const cardTV={
             :String(d.details||d.type||"failed");
           this._note="stream failed: "+why.slice(0,44);
           this._markBad(ch.url,code?code:"failed");
-          this._live=null;this._drop();
+          this._fsOff();this._live=null;this._drop();
           try{this._ctx&&this._ctx.rerender()}catch(_){}
         });
         h.loadSource(ch.url);h.attachMedia(el);
@@ -4486,7 +4526,7 @@ const cardTV={
             :c===2?" - network"
             :"");
           this._markBad(ch.url,c===4?"unplayable":c===2?"network":"failed");
-          this._live=null;this._drop();
+          this._fsOff();this._live=null;this._drop();
           try{this._ctx&&this._ctx.rerender()}catch(_){}
         },{once:true});
       }
@@ -4498,6 +4538,7 @@ const cardTV={
     this._hls=null;this._node=null;this._nodeUrl=null;
   },
   _stopLive(ctx){
+    this._fsOff();
     this._live=null;this._drop();this._note="stopped";ctx.rerender();
   },
 
@@ -4669,6 +4710,12 @@ const cardTV={
       const el=document.getElementById("tv-el");
       if(k==="enter"&&el){
         try{el.paused?el.play():el.pause()}catch(_){}
+      }
+      /* ▲ toggles the browser's full screen - the way back in after the
+         browser's own BACK/Esc left it with the channel still playing. */
+      if(k==="up"&&!held&&this._browser()){
+        if(this._fsEl()){this._fsMine=true;this._fsOff()}
+        else this._fsOn();
       }
       return true;
     }
